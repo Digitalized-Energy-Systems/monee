@@ -452,13 +452,15 @@ def _assemble_nlp_vectors(reg, m: CasModel, fix_unused: bool = True):
     f = ca.SX(0)
     for t in m.obj_terms:
         f = f + t
-    used = (
-        {s.name() for s in ca.symvar(ca.vertcat(g, f))} if fix_unused else None
-    )
+    used = {s.name() for s in ca.symvar(ca.vertcat(g, f))} if fix_unused else None
     x0, lbx, ubx = [], [], []
     for r in reg:
         lb, ub = r["lb"], r["ub"]
-        if used is not None and r["sx"].name() not in used and (lb == -INF) != (ub == INF):
+        if (
+            used is not None
+            and r["sx"].name() not in used
+            and (lb == -INF) != (ub == INF)
+        ):
             lb = ub = min(max(r["x0"], lb), ub)
         x0.append(r["x0"])
         lbx.append(lb)

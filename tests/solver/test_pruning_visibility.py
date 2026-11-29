@@ -172,7 +172,9 @@ def test_a_charging_storage_in_a_dropped_island_is_no_demand():
     mx.create_line(net, b0, b1, length_m=100, r_ohm_per_m=1e-4, x_ohm_per_m=1e-4)
     mx.create_power_load(net, b1, p_mw=0.5, q_mvar=0.0, name="shop")
     net.child_to(
-        mm.ElectricStorage(e_mwh_initial=0.5, e_mwh_max=1.0, p_max_mw=1.0, p_mw_initial=0.3),
+        mm.ElectricStorage(
+            e_mwh_initial=0.5, e_mwh_max=1.0, p_max_mw=1.0, p_mw_initial=0.3
+        ),
         b0,
     )
 
