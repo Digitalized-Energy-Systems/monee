@@ -634,18 +634,27 @@ def test_segmented_heat_loss_holds_in_the_miqcqp():
 
 
 @requires_gurobi
-def test_polar_nlp_load_shedding_raises_a_clear_error():
-    """Regression: gurobipy rejects ``loading_from_pu <= max`` (an NLExpr on the
-    left) with a bare GurobiError; the backend now names the way out."""
+def test_polar_nlp_load_shedding_on_gurobipy():
+    """Regression: gurobipy before 14 rejects ``loading_from_pu <= max`` (an
+    NLExpr on the left) with a bare GurobiError, which the backend turns into a
+    pointer to a formulation it handles; gurobipy 14 builds and solves it."""
+    import gurobipy as gp
+
     import monee
     from monee.problem.min_load_shedding import create_min_load_shedding_problem
 
-    with pytest.raises(NotImplementedError, match="el_misocp"):
-        monee.run_energy_flow_optimization(
+    def solve():
+        return monee.run_energy_flow_optimization(
             _ring_with_backup_tie(on_off=1),
             create_min_load_shedding_problem(check_pressure=False, check_t=False),
             solver="gurobi",
         )
+
+    if gp.gurobi.version() >= (14,):
+        assert solve().success
+    else:
+        with pytest.raises(NotImplementedError, match="el_misocp"):
+            solve()
 
 
 @requires_gurobi

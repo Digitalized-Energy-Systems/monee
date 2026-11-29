@@ -245,10 +245,11 @@ A concrete instance also works as the ``solver=`` argument of
 
       Usage (a bare ``solver="gurobi"`` routes here for single-period solves
       when ``gurobipy`` is importable; ``backend="gurobipy"`` makes it
-      explicit). The polar AC NLP electricity formulation, the default, cannot
-      be expressed on this backend (gurobipy rejects a nonlinear expression
-      on the left of a constraint) and raises :exc:`NotImplementedError`;
-      pass ``formulation="el_misocp"`` or ``"nonconvex_miqcqp"``:
+      explicit). Before Gurobi 14, the polar AC NLP electricity formulation,
+      the default, cannot be expressed on this backend (gurobipy rejects a
+      nonlinear expression on the left of a constraint) and raises
+      :exc:`NotImplementedError`; pass ``formulation="el_misocp"`` or
+      ``"nonconvex_miqcqp"`` there. Gurobi 14 builds it:
 
       .. code-block:: python
 
