@@ -1115,6 +1115,19 @@ class Network:
     def copy(self):
         return copy.deepcopy(self)
 
+    def _copy_for_solve(self):
+        """A solve's internal copy, remembering the caller's network so
+        callbacks keyed by models (``weight_for_load``) still match. A plain
+        :meth:`copy` is a network of its own."""
+        new = self.copy()
+        new._caller_network = self._caller
+        return new
+
+    @property
+    def _caller(self):
+        """The caller's network behind :meth:`_copy_for_solve`, else self."""
+        return getattr(self, "_caller_network", self)
+
     def __deepcopy__(self, memo):
         new = Network.__new__(Network)
         memo[id(self)] = new

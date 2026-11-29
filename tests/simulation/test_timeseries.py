@@ -263,6 +263,23 @@ def test_series_on_var_attribute_warns_up_front_in_simulation_run():
     assert math.isclose(p.iloc[1, 0], 0.8, rel_tol=1e-9)
 
 
+def test_series_on_a_reported_value_warns_that_it_has_no_effect():
+    """Regression: a series on ``Junction.t_k`` (a PostProcess recomputed from
+    the solution) was silently a no-op; only Var targets warned."""
+    # GIVEN
+    net = mm.Network(mm.create_water_grid("water"))
+    j0, j1 = mx.create_water_junction(net), mx.create_water_junction(net)
+    mx.create_water_ext_grid(net, j0, t_k=350)
+    mx.create_water_pipe(net, j0, j1, diameter_m=0.1, length_m=100)
+    mx.create_water_sink(net, j1, mass_flow_kgs=0.1)
+    td = TimeseriesData()
+    td.add_node_series(j1, "t_k", [340.0, 345.0])
+
+    # WHEN / THEN
+    with pytest.warns(UserWarning, match=r"recomputed from the solution.*'t_k'"):
+        run(net, td, steps=2)
+
+
 def test_series_on_var_attribute_silent_without_solve():
     # GIVEN
     net = _free_var_net()
@@ -972,6 +989,29 @@ def test_compound_series_does_not_clobber_controllable_var():
     assert isinstance(control_node.regulation, Var)
 
 
+def test_compound_sync_keeps_values_set_on_the_control_node():
+    # GIVEN a regulation and gas dispatch written onto the control node itself
+    net, chp_id = _chp_net()
+    chp = net.compound_by_id(chp_id).model
+    control_node = _chp_control_node(net)
+    control_node.regulation = 0.5
+    control_node.gas_mass_flow_kgs = 0.05
+
+    # WHEN the unchanged compound is synced
+    chp.sync()
+
+    # THEN the control node keeps them ...
+    assert control_node.regulation == 0.5
+    assert control_node.gas_mass_flow_kgs == 0.05
+
+    # ... until the compound's own attributes change
+    chp.regulation = 0.8
+    chp.mass_flow_setpoint_kgs = 0.07
+    chp.sync()
+    assert control_node.regulation == 0.8
+    assert control_node.gas_mass_flow_kgs == 0.07
+
+
 def test_unmatched_series_key_is_reported_before_the_first_step():
     # GIVEN
     net = _el_net(load_name="load")
@@ -1291,3 +1331,62 @@ def test_prescribed_replay_violation_raises_under_strict():
     with pytest.raises(ValidationError) as excinfo:
         run(net, td, dt_h=1.0, strict=True)
     assert any(w.category == "temporal" for w in excinfo.value.warnings)
+
+
+def test_compound_efficiency_series_reaches_the_heat_pump():
+    """Regression: a compound efficiency (an hourly COP) was silently ignored;
+    the control node kept the build-time value."""
+    from monee.simulation import run_timeseries
+
+    net = mm.Network()
+    bus = mx.create_bus(net)
+    mx.create_ext_power_grid(net, bus)
+    dhs = mx.dhs_structure(net, diameter_m=0.15, length_m=300, unidirectional=False)
+    seg = dhs.line(3, heat_exchanger_q_mw=[0, 0.3, 0.4])
+    dhs.attach_heat_plant(seg.supply.first, seg.return_.first, t_k=358.0)
+    hp = mx.create_p2h(
+        net,
+        bus,
+        cold_node_id=seg.return_.last,
+        hot_node_id=seg.supply.last,
+        heat_energy_mw=0.3,
+        diameter_m=0.1,
+        efficiency=3.0,
+    )
+    td = TimeseriesData()
+    td.add_compound_series(hp, "efficiency", [3.0, 4.0])
+
+    result = run_timeseries(net, td, steps=2)
+
+    heat = result.get_result_for(mm.PowerToHeatControlNode, "heat_mw").iloc[:, 0]
+    el = result.get_result_for(mm.PowerToHeatControlNode, "el_mw").iloc[:, 0]
+    assert heat.tolist() == pytest.approx([-0.3, -0.4], abs=1e-6)
+    assert el.tolist() == pytest.approx([0.1, 0.1], abs=1e-6)
+
+
+def test_lossy_storage_with_a_dispatch_series_integrates_its_efficiencies():
+    """Regression: the CasADi build-once path turned the series into a
+    parameter and crashed with AttributeError on the charge split."""
+    net = mm.Network()
+    b0, b1 = mx.create_bus(net), mx.create_bus(net)
+    mx.create_ext_power_grid(net, b0)
+    mx.create_line(net, b0, b1, 100, 1e-4, 1e-4)
+    storage = net.child_to(
+        mm.ElectricStorage(
+            e_mwh_initial=0.5,
+            e_mwh_max=2.0,
+            p_max_mw=0.5,
+            efficiency_charge=0.9,
+            efficiency_discharge=0.9,
+        ),
+        b1,
+    )
+    td = TimeseriesData()
+    td.add_child_series(storage, "p_mw", [0.2, -0.3, 0.1])
+
+    result = run(net, td, steps=3)
+
+    e_mwh = result.get_result_for_id(storage, "e_mwh")
+    assert e_mwh.tolist() == pytest.approx(
+        [0.5 + 0.18, 0.68 - 0.3 / 0.9, 0.68 - 0.3 / 0.9 + 0.09], abs=1e-6
+    )

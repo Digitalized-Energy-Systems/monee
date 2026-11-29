@@ -113,10 +113,44 @@ def _grb_status_map(grb) -> dict[int, tuple[str, str]]:
     return out
 
 
+# gurobipy refuses any relational with a nonlinear expression on its left side
+# (``NLExpr.__le__`` & co. raise) before _add_temp_constr can rewrite it.
+_NL_FORM_ERROR = "Nonlinear constraints must take the form y=f(x)"
+_NL_FORM_HINT = (
+    "The gurobipy backend could not build a constraint with a nonlinear "
+    "expression on its left side (gurobipy only accepts 'y = f(x)'); typical "
+    "sources are the polar AC NLP electricity formulation (the default) and "
+    "problem limits on its nonlinear reports such as loading_from_pu. Pass a "
+    "formulation the backend handles, e.g. formulation='el_misocp' or "
+    "'nonconvex_miqcqp', or use solver='scip' / solver='ipopt'. See the "
+    "concepts/solvers docs page."
+)
+
 DEFAULT_GUROBI_PARAMS: dict = {
     "MIPGap": 1e-3,
     "TimeLimit": 300,
 }
+
+_SOLVER_STATS = (
+    ("obj", "ObjVal"),
+    ("bound", "ObjBound"),
+    ("gap", "MIPGap"),
+    ("runtime_s", "Runtime"),
+    ("status", "Status"),
+    ("nodes", "NodeCount"),
+)
+
+
+def _solver_stats(gm) -> dict:
+    """Final objective, dual bound, gap, runtime, status and node count of the
+    solved Gurobi model; NaN where Gurobi has none (no incumbent, an LP)."""
+    stats = {}
+    for key, attr in _SOLVER_STATS:
+        try:
+            stats[key] = float(getattr(gm, attr))
+        except Exception:  # noqa: BLE001 - attribute unavailable for this model
+            stats[key] = float("nan")
+    return stats
 
 
 def _require_gurobipy():
@@ -140,9 +174,10 @@ class GurobiIISReport:
     can be carried on :attr:`SolverResult.infeasibility_report` uniformly.
     """
 
-    def __init__(self, constraints: list[str], bounds: list[str]):
+    def __init__(self, constraints: list[str], bounds: list[str], note: str = ""):
         self.constraints = constraints
         self.bounds = bounds
+        self.note = note
 
     @staticmethod
     def _section(title: str, items: list[str], max_items: int) -> list[str]:
@@ -159,8 +194,15 @@ class GurobiIISReport:
             lines += self._section("Variable bounds", self.bounds, max_items)
         if self.constraints:
             lines += self._section("Constraints", self.constraints, max_items)
-        if not self.bounds and not self.constraints:
-            lines.append("  (empty IIS - model may be unbounded, not infeasible)")
+        if self.note:
+            lines.append(f"  ({self.note})")
+        elif not self.bounds and not self.constraints:
+            # Built only for a proven INFEASIBLE status (INF_OR_UNBD is
+            # re-solved first), so an empty set never means unbounded.
+            lines.append(
+                "  (empty IIS: Gurobi proved the model infeasible but flagged no "
+                "constraint or bound)"
+            )
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -194,12 +236,22 @@ class GurobipySolver(SolverInterface):
 
     Args:
         params: extra Gurobi parameters merged over :data:`DEFAULT_GUROBI_PARAMS`
-            (e.g. ``{"TimeLimit": 60, "MIPGap": 1e-4}``).
+            (e.g. ``{"TimeLimit": 60, "MIPGap": 1e-4}``). :meth:`solve` also
+            takes a per-call ``solver_options`` dict merged over these, as the
+            Pyomo backend does; a ``None`` value drops the key (Gurobi default).
+        iis: compute an IIS (``computeIIS``) when a solve is proven
+            infeasible. ``False`` skips it; on large nonconvex models the IIS
+            can take far longer than the solve, which matters in sweeps that
+            expect infeasible cases.
     """
 
     _BOUND_SNAP_TOL = 1e-9
 
     _LEX_AUX_MIPGAP = 1e-2
+
+    # Gurobi stops on its presolved model's gap; uncrushing the incumbent can
+    # widen the reported gap slightly (seen up to 1.7x the tolerance).
+    _GAP_SLACK = 10.0
 
     # ``Var.Start`` only accelerates incumbent finding; per-step cost on this
     # backend is presolve/branching-dominated, so previous-solution seeding
@@ -207,12 +259,13 @@ class GurobipySolver(SolverInterface):
     # simbench MES.
     benefits_from_warm_start = False
 
-    def __init__(self, params: dict | None = None):
+    def __init__(self, params: dict | None = None, iis: bool = True):
         self._backend_name = "gurobipy"
         self._solver_name = "gurobi"
         self._params = dict(DEFAULT_GUROBI_PARAMS)
         if params:
             self._params.update(params)
+        self.iis = iis
         # Per-solve state, (re)initialised at the top of solve().
         self._simulation: bool = False
         self._gp = None
@@ -500,6 +553,36 @@ class GurobipySolver(SolverInterface):
         """``(solver_status, termination_condition)`` strings for a GRB status."""
         return _grb_status_map(self._GRB).get(status, ("unknown", "unknown"))
 
+    @classmethod
+    def _gap_unproven(cls, gm) -> bool:
+        """Whether a single-objective (minimised) solve's incumbent lies far
+        outside both MIPGap and MIPGapAbs of Gurobi's final bound. Gurobi's
+        non-convex branch and bound can empty its tree on numerically pruned
+        nodes and still report OPTIMAL with that gap. The relative gap is
+        taken of ``max(|obj|, largest objective coefficient)``, which stays
+        meaningful near a zero optimum and in any objective unit."""
+        if gm.NumObj > 1:
+            return False
+        try:
+            obj, bound = gm.ObjVal, gm.ObjBound
+        except Exception:  # noqa: BLE001 - no bound: LP or continuous convex model
+            return False
+        scale = max(abs(obj), cls._objective_scale(gm))
+        tol = max(gm.Params.MIPGapAbs, gm.Params.MIPGap * scale)
+        return obj - bound > cls._GAP_SLACK * tol + 1e-6 * scale
+
+    @staticmethod
+    def _objective_scale(gm) -> float:
+        """Largest magnitude of a linear or quadratic objective coefficient."""
+        try:
+            coeffs = [abs(c) for c in gm.getAttr("Obj", gm.getVars())]
+            objective = gm.getObjective()
+            if hasattr(objective, "getLinExpr"):  # QuadExpr
+                coeffs += [abs(objective.getCoeff(i)) for i in range(objective.size())]
+        except Exception:  # noqa: BLE001 - no coefficients to read
+            return 1.0
+        return max(coeffs, default=1.0)
+
     def _classify(self, gm, *, phase_label: str):
         """Map a Gurobi status to ``(success, report, solver_status,
         termination_condition)``.  OPTIMAL -> silent success; INFEASIBLE -> IIS
@@ -520,6 +603,16 @@ class GurobipySolver(SolverInterface):
             gm.optimize()
             status = gm.Status
         solver_status, tc = self._status_strings(status)
+        if status == GRB.OPTIMAL and self._gap_unproven(gm):
+            _log.warning(
+                "%s returned OPTIMAL, but its incumbent %.10g is far outside "
+                "MIPGap/MIPGapAbs of its final bound %.10g; reporting it as a "
+                "feasible, unproven solution.",
+                phase_label,
+                gm.ObjVal,
+                gm.ObjBound,
+            )
+            return True, None, *_GRB_STATUS_TO_STRINGS["SUBOPTIMAL"]
         if status == GRB.OPTIMAL:
             return True, None, solver_status, tc
         if status == GRB.INFEASIBLE:
@@ -544,30 +637,39 @@ class GurobipySolver(SolverInterface):
         return False, None, solver_status, tc
 
     def _compute_iis(self, gm) -> GurobiIISReport:
+        if not self.iis:
+            return GurobiIISReport([], [], note="IIS not computed: iis=False")
         constraints: list[str] = []
         bounds: list[str] = []
+        note = ""
         try:
             gm.computeIIS()
             self._collect_iis_constraints(gm, constraints)
             self._collect_iis_bounds(gm, bounds)
+            # TimeLimit also caps computeIIS, which then returns what it has.
+            if not gm.IISMinimal:
+                note = "IIS computation stopped early; the set may not be minimal"
         except Exception as exc:  # pragma: no cover - IIS can itself fail
             _log.warning("Gurobi computeIIS failed: %s", exc)
-        return GurobiIISReport(constraints, bounds)
+            note = f"IIS computation failed: {exc}"
+        return GurobiIISReport(constraints, bounds, note)
 
     @staticmethod
     def _collect_iis_constraints(gm, constraints: list[str]) -> None:
         for c in gm.getConstrs():
             if c.IISConstr:
                 constraints.append(c.ConstrName or f"c{c.index}")
-        for gc in gm.getGenConstrs():
+        # Unlike Constr, GenConstr and QConstr have no ``index``; number the
+        # unnamed ones by their position in the pool instead.
+        for i, gc in enumerate(gm.getGenConstrs()):
             if getattr(gc, "IISGenConstr", 0):
-                constraints.append(gc.GenConstrName or f"genc{gc.index}")
+                constraints.append(gc.GenConstrName or f"genc{i}")
         # Quadratic rows live in their own pool; without them an IIS whose
         # blocking constraint is e.g. a Weymouth or a bilinear heat balance
         # reports as bounds-only and reads like a mystery.
-        for qc in gm.getQConstrs():
+        for i, qc in enumerate(gm.getQConstrs()):
             if getattr(qc, "IISQConstr", 0):
-                constraints.append(qc.QCName or f"qc{qc.index}")
+                constraints.append(qc.QCName or f"qc{i}")
 
     @staticmethod
     def _collect_iis_bounds(gm, bounds: list[str]) -> None:
@@ -588,6 +690,7 @@ class GurobipySolver(SolverInterface):
         simulation: bool = False,
         formulation=None,
         strict: bool = False,
+        solver_options: dict | None = None,
         **kwargs,
     ):
         gp, GRB, nlfunc = _require_gurobipy()
@@ -607,7 +710,16 @@ class GurobipySolver(SolverInterface):
                 simulation=simulation,
                 formulation=formulation,
                 strict=strict,
+                params={
+                    key: val
+                    for key, val in {**self._params, **(solver_options or {})}.items()
+                    if val is not None
+                },
             )
+        except gp.GurobiError as exc:
+            if _NL_FORM_ERROR not in str(exc):
+                raise
+            raise NotImplementedError(_NL_FORM_HINT) from exc
         finally:
             gm.dispose()
 
@@ -623,9 +735,10 @@ class GurobipySolver(SolverInterface):
         simulation,
         formulation,
         strict=False,
+        params=None,
     ):
         gm.setParam("OutputFlag", 1 if debug else 0)
-        for key, val in self._params.items():
+        for key, val in (self._params if params is None else params).items():
             gm.setParam(key, val)
 
         # Two objective buckets for lexicographic mode (single sum otherwise).
@@ -760,6 +873,7 @@ class GurobipySolver(SolverInterface):
             aux_objective=(
                 None if user_objective is None else obj_val - user_objective
             ),
+            solver_stats=_solver_stats(gm),
         )
         return validate_result(
             network,
@@ -821,16 +935,15 @@ class GurobipySolver(SolverInterface):
         quadratic/nonlinear objectives ``setObjectiveN`` cannot, and is the
         correct path for MISOCP/MIQCP models (see :meth:`_solve_lexicographic`)."""
         # Phase 1: user objective only - solved to the model's (tight) MIPGap.
+        mip_gap = gm.Params.MIPGap
         self._set_objective(gm, user_obj_exprs)
         gm.optimize()
-        success, report, status_str, tc_str = self._classify(
-            gm, phase_label="Lexicographic phase 1"
-        )
-        if not success:
-            return success, report, status_str, tc_str
+        phase1 = self._classify(gm, phase_label="Lexicographic phase 1")
+        if not phase1[0]:
+            return phase1
 
         s_star = gm.ObjVal
-        slack = self._lex_cap_slack(s_star, self._params.get("MIPGap", 0.0))
+        slack = self._lex_cap_slack(s_star, mip_gap)
         self._add_temp_constr(gm, sum(user_obj_exprs) <= s_star + slack, name="lex_cap")
 
         self._set_objective(gm, aux_obj_exprs)
@@ -838,14 +951,17 @@ class GurobipySolver(SolverInterface):
             gm.setParam("MIPGap", self._LEX_AUX_MIPGAP)
             try:
                 gm.optimize()
+                # classified against the aux gap it was solved to
+                phase2 = self._classify(gm, phase_label="Lexicographic phase 2")
             finally:
-                gm.setParam(
-                    "MIPGap",
-                    self._params.get("MIPGap", DEFAULT_GUROBI_PARAMS["MIPGap"]),
-                )
+                gm.setParam("MIPGap", mip_gap)
         else:
             gm.optimize()
-        return self._classify(gm, phase_label="Lexicographic phase 2")
+            phase2 = self._classify(gm, phase_label="Lexicographic phase 2")
+        # an unproven user tier stays unproven whatever phase 2 reports
+        if phase2[0] and phase1[3] != "optimal":
+            return phase1
+        return phase2
 
     # --------- equation-building passes (mirror PyomoSolver) ---------
 
@@ -866,15 +982,8 @@ class GurobipySolver(SolverInterface):
         user_obj_exprs,
         period_index=None,
     ):
-        if optimization_problem.constraints is not None and (
-            not optimization_problem.constraints.empty
-        ):
-            self._add_equations(
-                gm,
-                optimization_problem.constraints.all(
-                    network, period_index=period_index
-                ),
-            )
+        for constraints in optimization_problem._constraint_sets():
+            self._add_equations(gm, constraints.all(network, period_index=period_index))
         obj = None
         for objective in (
             optimization_problem.objectives.all(network, period_index=period_index)
@@ -1486,9 +1595,12 @@ class GurobipyTimeseries:
         violations = compute_bound_violations(
             self._nodes, self._branches, self._compounds, self._network
         )
+        # The persistent model re-solves the same network object every step;
+        # hand out a snapshot so each step's result.network keeps its values.
+        network = self._network.copy()
         return SolverResult(
-            self._network,
-            self._network.as_result_dataframe_dict(),
+            network,
+            network.as_result_dataframe_dict(),
             self._last_objective,
             ok,
             violations,

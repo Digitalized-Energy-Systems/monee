@@ -165,8 +165,8 @@ By default each successful step's solved values are also carried into the
 Stepper's working copy, so the next solve starts from the previous solution
 instead of the base network's initial values. On the CasADi backend such
 solves additionally run with IPOPT warm start options (a small initial
-barrier), which typically cuts the iteration count by half or more on
-repeated, similar steps. Islanded components keep their last solved values,
+barrier), which cuts the iteration count on small, smooth networks but can
+raise it several times on multi-energy networks (see below). Islanded components keep their last solved values,
 so a component that rejoins later starts from a sane point. Pass
 ``warm_start=False`` to solve every step from the base network's initial
 values instead.
@@ -182,28 +182,11 @@ network, so the default warm start writes solved values into it after every
 successful step; pass ``warm_start=False`` there if the network must stay
 strictly caller-owned.
 
-On large networks using the smooth gas and heat NLP formulations (several
-hundred nodes, such as the simbench based MES from the test suite) the
-warm start options that monee passes to IPOPT by default can backfire: iteration counts roughly
-double compared to cold starts, because the previous solution sits on the
-degenerate bounds of the pos/neg flow splits. For such networks either pass
-``warm_start=False``, or keep the value carry-over but soften the warm
-options per solver instance:
-
-.. code-block:: python
-
-   from monee.solver import CasADiSolver
-
-   solver = CasADiSolver(solver_options={
-       "ipopt.warm_start_init_point": "no",
-       "ipopt.mu_init": 1e-5,
-   })
-   c = Stepper(net, solver=solver)
-
-This measured about 1.4x faster than cold starts on the simbench MES, at
-the cost of occasional failed steps (each self-heals with a flat start
-retry) and warm results only being feasible to the warm tolerance rather
-than converging as tightly as cold ones.
+The carry-over includes the variables a formulation declares on the solve
+copy only (signed flows, junction pressures, exchanger temperatures), so a
+step whose data did not change re-converges in zero or one IPOPT iterations
+(the bundled 32-node :func:`~monee.network.create_monee_benchmark_net`: 0-1
+iterations per step warm against 56 cold).
 
 ----
 

@@ -14,7 +14,9 @@ from monee.model.core import (
     Compound,
     CompoundModel,
     Const,
+    Intermediate,
     Node,
+    PostProcess,
     Var,
 )
 from monee.simulation.core import solve
@@ -60,11 +62,11 @@ _SERIES_KINDS = (
 _SERIES_ATTRS = tuple(attr for _, attr, _, _ in _SERIES_KINDS)
 
 
-def _var_attrs(model, series_dict: dict, key) -> list[str]:
+def _var_attrs(model, series_dict: dict, key, kinds=Var) -> list[str]:
     if key is None:
         return []
     attrs = series_dict.get(key, ())
-    return [attr for attr in attrs if isinstance(getattr(model, attr, None), Var)]
+    return [attr for attr in attrs if isinstance(getattr(model, attr, None), kinds)]
 
 
 def _unsuccessful_solve_error(step: int, result) -> RuntimeError:
@@ -336,11 +338,12 @@ class TimeseriesData:
             warnings.warn(message, stacklevel=2)
         return unbound
 
-    def var_targets(self, net: Network) -> list[tuple[str, Any, str, Any]]:
+    def var_targets(self, net: Network, kinds=Var) -> list[tuple[str, Any, str, Any]]:
         """Registered series whose target attribute is a solver ``Var`` on the
         bound component's model, as ``(kind, key, attribute, model)`` tuples.
         In a simulation such a series does not act as an input: the solver
-        owns the Var's value (see :func:`run`)."""
+        owns the Var's value (see :func:`run`). *kinds* selects other
+        attribute types instead (e.g. the reporting-only ``PostProcess``)."""
         lookups: dict[type, list[tuple[str, dict, str | None]]] = {}
         for kind, attr, cat, key_attr in _SERIES_KINDS:
             lookups.setdefault(cat, []).append((kind, getattr(self, attr), key_attr))
@@ -348,7 +351,7 @@ class TimeseriesData:
         for comp in net.iter_all_components():
             for kind, series_dict, key_attr in lookups[type(comp)]:
                 key = comp.id if key_attr is None else getattr(comp, key_attr, None)
-                for attr in _var_attrs(comp.model, series_dict, key):
+                for attr in _var_attrs(comp.model, series_dict, key, kinds):
                     hits.append((kind, key, attr, comp.model))
         return hits
 
@@ -453,6 +456,7 @@ class TimeseriesResult:
         backend_used: str | None = None,
         solver_used: str | None = None,
         index_offset: int = 0,
+        reuse_path: str | None = None,
     ) -> None:
         self._step_results = step_results
         self._datetime_index = datetime_index
@@ -463,6 +467,9 @@ class TimeseriesResult:
         #: (see :func:`monee.solver.dispatch.resolve_solver`).
         self.backend_used = backend_used
         self.solver_used = solver_used
+        #: Build-once reuse driver that solved the run (``"casadi"`` /
+        #: ``"gurobipy"``), ``None`` for the per-step rebuild loop.
+        self.reuse_path = reuse_path
         self._cache: dict[tuple, pandas.DataFrame] = {}
 
     @property
@@ -815,8 +822,9 @@ def _dt_h_at_step(datetime_index, step: int) -> float | None:
 
 
 def _td_has_name_or_compound_series(td: TimeseriesData) -> bool:
-    """True if *td* carries series the build-once reuse drivers do not wire
-    (only id-addressed child/node/branch series are declared as parameters)."""
+    """True if *td* carries series the gurobipy build-once driver does not
+    wire (it declares only id-addressed child/node/branch series as
+    parameters; the CasADi driver handles name and compound series too)."""
     return bool(
         td._child_name_to_series
         or td._branch_name_to_series
@@ -825,14 +833,36 @@ def _td_has_name_or_compound_series(td: TimeseriesData) -> bool:
     )
 
 
+def _td_switches_topology(td: TimeseriesData, net) -> bool:
+    """True if a branch ``on_off`` series opens a branch at some step (or
+    closes one that the base network has open). Pruning reads ``on_off`` once
+    when a build-once reuse driver is built, so such a series needs the
+    per-step rebuild loop to drop and re-add the isolated part."""
+    for branch in net.branches:
+        series = td._branch_id_to_series.get(branch.id, {}).get("on_off")
+        name = getattr(branch, "name", None)
+        if name is not None and name in td._branch_name_to_series:
+            series = td._branch_name_to_series[name].get("on_off", series)
+        if series is None:
+            continue
+        base = branch.model.on_off
+        if any(float(v) == 0 for v in series) or (
+            isinstance(base, int | float) and base == 0
+        ):
+            return True
+    return False
+
+
 def _only_reuse_kwargs(solver_kwargs) -> bool:
     """True if only kwargs the reuse drivers understand are present."""
     return not (set(solver_kwargs) - {"simulation", "formulation"})
 
 
-def _reuse_step_loop(ts, steps, on_step_error, progress_callback) -> list["StepResult"]:
+def _reuse_step_loop(
+    ts, steps, on_step_error, progress_callback, start=0
+) -> list["StepResult"]:
     step_results: list[StepResult] = []
-    for step in range(steps):
+    for step in range(start, steps):
         try:
             sr = StepResult(step=step, result=ts.step_result(step))
         except Exception as exc:
@@ -847,26 +877,44 @@ def _reuse_step_loop(ts, steps, on_step_error, progress_callback) -> list["StepR
 
 
 def _casadi_reuse_eligible(
-    net, solver, optimization_problem, step_hooks, timeseries_data, solver_kwargs
+    net,
+    solver,
+    optimization_problem,
+    step_hooks,
+    timeseries_data,
+    solver_kwargs,
+    datetime_index=None,
 ) -> bool:
     """Whether the build-once / re-solve CasADi graph-reuse path can replace the
     per-step rebuild loop and produce identical results.
 
-    The parametric reuse driver only handles memory-less, id-addressed series on
-    a plain power flow, so it is gated to exactly those cases; anything else
-    (optimisation problem, step hooks observing temporal state, temporal coupling
-    in the network, name-addressed or compound series, or solver kwargs it cannot
-    honour) falls back to the standard loop.
+    The parametric reuse driver handles series on a plain power flow (id- and
+    name-addressed, compound series included:
+    ``CasADiTimeseries._declare_params`` declares them all) and carries the
+    previous step's state of temporally coupled networks at a constant
+    ``dt_h``; anything else (optimisation problem, step hooks observing
+    temporal state, per-step intervals from a ``datetime_index`` under
+    temporal coupling, a temporally coupled model without variables, or
+    solver kwargs it cannot honour) falls back to the standard loop.
     """
     if not _is_casadi_solver(solver):
         return False
     if optimization_problem is not None or step_hooks:
         return False
-    # The reuse driver carries no inter-step state, so any temporal coupling
-    # (storage/linepack/LTC) must go through the per-step loop instead.
-    if _network_has_temporal_coupling(net):
+    if datetime_index is not None and _network_has_temporal_coupling(net):
         return False
-    if _td_has_name_or_compound_series(timeseries_data):
+    # the loop checks the constraints of such a model against the replayed
+    # values (_temporal_replay_violations); the build-once graph cannot
+    if any(
+        not _declares_var(c.model)
+        and any(
+            hasattr(owner, "inter_temporal_equations")
+            for owner in (c.model, getattr(c, "formulation", None))
+        )
+        for c in net.iter_all_components()
+    ):
+        return False
+    if _td_switches_topology(timeseries_data, net):
         return False
     return _only_reuse_kwargs(solver_kwargs)
 
@@ -880,26 +928,56 @@ def _run_casadi_reuse(
     progress_callback,
     datetime_index,
     solver_kwargs,
-) -> "TimeseriesResult":
+    dt_h=None,
+) -> "TimeseriesResult | None":
     """Build the CasADi NLP + IPOPT solver once and re-solve each step with a
     warm start (no per-step rebuild/recompile). Equivalent results to the
-    standard loop for the gated cases (see :func:`_casadi_reuse_eligible`)."""
+    standard loop for the gated cases (see :func:`_casadi_reuse_eligible`).
+    A temporally coupled run solves its first step, whose models fall back to
+    their initial state, with the standard loop. Returns ``None`` when the
+    driver cannot represent the run, so the caller uses the standard loop."""
     from monee.solver.casadi import CasADiTimeseries
 
-    ts = CasADiTimeseries(
-        net,
-        timeseries_data,
-        formulation=solver_kwargs.get("formulation"),
-        simulation=solver_kwargs.get("simulation", False),
-        steps=steps,
-        solver_options=solver.solver_options,
+    try:
+        ts = CasADiTimeseries(
+            net,
+            timeseries_data,
+            formulation=solver_kwargs.get("formulation"),
+            simulation=solver_kwargs.get("simulation", False),
+            steps=steps,
+            solver_options=solver.solver_options,
+            dt_h=1.0 if dt_h is None else dt_h,
+        )
+    except (ValueError, NotImplementedError) as exc:
+        _log.debug("run_timeseries: CasADi build-once driver unavailable (%s)", exc)
+        return None
+    step_results = []
+    if _network_has_temporal_coupling(net):
+        first = run(
+            net,
+            timeseries_data,
+            steps=1,
+            solver=solver,
+            on_step_error=on_step_error,
+            progress_callback=progress_callback
+            and (lambda step, _n: progress_callback(step, steps)),
+            dt_h=dt_h,
+            reuse=False,
+            **solver_kwargs,
+        ).step_results[0]
+        if first.failed:
+            return None
+        ts.carry_state(first.result.network)
+        step_results.append(first)
+    step_results += _reuse_step_loop(
+        ts, steps, on_step_error, progress_callback, start=len(step_results)
     )
-    step_results = _reuse_step_loop(ts, steps, on_step_error, progress_callback)
     return TimeseriesResult(
         step_results,
         datetime_index=datetime_index,
         backend_used="casadi",
         solver_used="ipopt",
+        reuse_path="casadi",
     )
 
 
@@ -961,6 +1039,8 @@ def _gurobipy_reuse_eligible(
         return False
     if _td_has_name_or_compound_series(timeseries_data):
         return False
+    if _td_switches_topology(timeseries_data, net):
+        return False
     return _only_reuse_kwargs(solver_kwargs)
 
 
@@ -1007,6 +1087,7 @@ def _run_gurobipy_reuse(
         datetime_index=datetime_index,
         backend_used="gurobipy",
         solver_used="gurobi",
+        reuse_path="gurobipy",
     )
 
 
@@ -1069,6 +1150,29 @@ _VAR_SERIES_CONTEXTS = {
 }
 
 
+def _warn_on_report_series_targets(timeseries_data: TimeseriesData, net) -> None:
+    """Warn once at run start when a registered series targets a reported
+    value (``PostProcess`` / ``Intermediate``, e.g. ``Junction.t_k``): it is
+    recomputed from the solution, so the series has no effect at all."""
+    hits = timeseries_data.var_targets(net, kinds=(PostProcess, Intermediate))
+    if not hits:
+        return
+    details = [
+        f"{kind} {key!r} attribute {attr!r} on {type(model).__name__} "
+        f"(settable inputs: {', '.join(_settable_inputs(model)[:8]) or 'none'})"
+        for kind, key, attr, model in hits
+    ]
+    warnings.warn(
+        "Timeseries series target reported values that are recomputed from "
+        "the solution, so they have no effect: "
+        + "; ".join(details)
+        + ". A node quantity is usually driven via the input of an attached "
+        "boundary child (for example an ExtHydrGrid's 't_k'). See the "
+        "how-to/timeseries docs page.",
+        stacklevel=4,
+    )
+
+
 def _warn_on_var_series_targets(
     timeseries_data: TimeseriesData, net: Network, context: str = "simulation"
 ) -> None:
@@ -1079,6 +1183,7 @@ def _warn_on_var_series_targets(
     (``run_timeseries``) and the single-shot (``run_multi_period``) path;
     *context* selects the consequence clause and does not change when it
     fires."""
+    _warn_on_report_series_targets(timeseries_data, net)
     hits = timeseries_data.var_targets(net)
     if not hits:
         return
@@ -1123,6 +1228,7 @@ def run(  # NOSONAR
     progress_callback: Callable[[int, int], None] | None = None,
     datetime_index: pandas.DatetimeIndex | None = None,
     dt_h: float | None = None,
+    reuse: bool | str | None = None,
     **solver_kwargs,
 ) -> TimeseriesResult:
     """Run a timeseries simulation: copy net, apply timeseries, solve, collect.
@@ -1155,10 +1261,18 @@ def run(  # NOSONAR
     ``inter_step_equations`` (default ``None`` keeps the StepState default of
     1.0). ``datetime_index`` overrides ``dt_h`` with per-step intervals.
 
+    ``reuse`` selects the solve path: ``None`` (default) takes a build-once
+    reuse driver (CasADi graph reuse, gurobipy model reuse) whenever the run is
+    eligible and the per-step rebuild loop otherwise, ``False`` always rebuilds
+    every step, and ``"require"`` raises ``ValueError`` when no reuse driver
+    can take the run. ``TimeseriesResult.reuse_path`` records the path taken.
+
     ``step_hooks`` entries may be :class:`StepHook` instances (receiving both
     ``pre_run`` and ``post_run``) or plain callables, which only receive the
     post-run call ``hook(net_copy, step, step_state, step_result, base_net)``.
     """
+    if reuse not in (None, False, "require"):
+        raise ValueError(f"reuse must be None, False or 'require'; got {reuse!r}.")
     steps = _resolve_steps(steps, timeseries_data)
     if timeseries_data is None:
         timeseries_data = TimeseriesData()
@@ -1167,6 +1281,8 @@ def run(  # NOSONAR
         solver_kwargs.setdefault("simulation", True)
     if solve_flag and solver_kwargs.get("simulation"):
         _warn_on_var_series_targets(timeseries_data, net)
+    elif solve_flag:
+        _warn_on_report_series_targets(timeseries_data, net)
     if step_hooks is None:
         step_hooks = []
     if on_step_error not in ("raise", "skip"):
@@ -1193,17 +1309,19 @@ def run(  # NOSONAR
     # CasADi graph-reuse fast path: build the NLP + IPOPT solver once and
     # re-solve each step with a warm start instead of rebuilding/recompiling the
     # whole model every step. Gated to the cases that produce identical results
-    # (plain power flow, id-addressed memory-less series, no hooks/optimisation).
-    if solve_flag and _casadi_reuse_eligible(
+    # (see :func:`_casadi_reuse_eligible`).
+    try_reuse = solve_flag and reuse is not False
+    if try_reuse and _casadi_reuse_eligible(
         net,
         resolved_solver,
         optimization_problem,
         step_hooks,
         timeseries_data,
         solver_kwargs,
+        datetime_index,
     ):
         _log.debug("run_timeseries: using CasADi build-once graph-reuse fast path")
-        return _run_casadi_reuse(
+        reuse_result = _run_casadi_reuse(
             net,
             resolved_solver,
             timeseries_data,
@@ -1212,13 +1330,16 @@ def run(  # NOSONAR
             progress_callback,
             datetime_index,
             solver_kwargs,
+            dt_h,
         )
+        if reuse_result is not None:
+            return reuse_result
 
     # gurobipy model-reuse fast path: build the gurobipy model once and re-bound
     # the time-varying inputs (and carried inter-step state) per step instead of
     # reconstructing the whole model every step. Gated to the cases that produce
     # identical results (see :func:`_gurobipy_reuse_eligible`).
-    if solve_flag and _gurobipy_reuse_eligible(
+    if try_reuse and _gurobipy_reuse_eligible(
         net,
         resolved_solver,
         optimization_problem,
@@ -1241,6 +1362,13 @@ def run(  # NOSONAR
         )
         if reuse_result is not None:
             return reuse_result
+    if reuse == "require":
+        raise ValueError(
+            "run_timeseries(reuse='require'): no build-once reuse driver can take "
+            "this run (it needs a CasADi or gurobipy solver, no optimisation "
+            "problem or step hooks, and series/extensions the driver supports; "
+            "see the how-to/timeseries docs page)."
+        )
 
     step_results: list[StepResult] = []
     step_state = StepState()
@@ -1257,7 +1385,7 @@ def run(  # NOSONAR
             if isinstance(hook, StepHook):
                 hook.pre_run(net, step, step_state)
 
-        net_copy = net.copy()
+        net_copy = net._copy_for_solve()
         timeseries_data.apply_to_network(net_copy, step)
 
         if solve_flag:

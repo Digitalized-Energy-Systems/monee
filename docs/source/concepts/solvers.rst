@@ -49,7 +49,7 @@ automatically:
 
 .. code-block:: python
 
-    # Names other than ipopt/apopt/bpopt route to Pyomo (solver must be installed):
+    # scip and other names route to Pyomo; gurobi uses gurobipy when it is installed:
     result = solve(net, optimization_problem=problem, solver="gurobi")
     result = run_energy_flow(net, solver="scip")
 
@@ -63,8 +63,14 @@ The routing rules (implemented in :func:`~monee.solver.resolve_solver` in
   solvers).
 - ``"auto"`` runs the default back-end and retries once on SCIP if it ends in a
   numerics failure; see `Automatic back-end fallback`_ below.
-- Any other name (``"gurobi"``, ``"scip"``, ``"glpk"``,
-  ``"cbc"``, …) is forwarded to Pyomo's ``SolverFactory``.
+- ``"gurobi"`` routes to the native in-memory gurobipy back-end when
+  ``gurobipy`` is importable and the solve is single-period. Multi-period
+  solves, or an environment without ``gurobipy``, use Pyomo's Gurobi plugin.
+  Both take the quadratic formulations (``nonconvex_miqcqp``, ``el_misocp``
+  ...), switchable branches included; another Pyomo plugin name (for example
+  ``"gurobi_direct"``) is forwarded to Pyomo unchanged.
+- Any other name (``"scip"``, ``"glpk"``, ``"cbc"``, …) is forwarded to
+  Pyomo's ``SolverFactory``.
 - ``backend="casadi"`` / ``"gekko"`` / ``"pyomo"`` / ``"gurobipy"`` overrides
   the automatic routing. The CasADi and gurobipy back-ends each provide one
   solver only (``"ipopt"`` and ``"gurobi"`` respectively).
@@ -237,8 +243,12 @@ A concrete instance also works as the ``solver=`` argument of
       - Requires the ``gurobipy`` package and a valid Gurobi licence
         installed separately (Gurobi 12 or newer for the NLP formulations).
 
-      Usage (note the explicit ``backend=``: a bare ``solver="gurobi"`` routes
-      to Pyomo, not to this backend):
+      Usage (a bare ``solver="gurobi"`` routes here for single-period solves
+      when ``gurobipy`` is importable; ``backend="gurobipy"`` makes it
+      explicit). The polar AC NLP electricity formulation, the default, cannot
+      be expressed on this backend (gurobipy rejects a nonlinear expression
+      on the left of a constraint) and raises :exc:`NotImplementedError`;
+      pass ``formulation="el_misocp"`` or ``"nonconvex_miqcqp"``:
 
       .. code-block:: python
 
@@ -416,8 +426,9 @@ occasionally fails the step computation. The Stepper therefore hints the
 CasADi back-end (``CasADiSolver.set_warm_start_hint``, a no-op on the other
 back-ends) whenever the injected values are a previous solution, and that
 solve runs with IPOPT warm start options (``mu_init=1e-6``, small bound
-pushes) instead. On the bundled multi-energy benchmark network this roughly
-halves the wall time per step (see ``benchmarks/stepper_warm_start.py``).
+pushes) instead. Those options need the whole previous point, including
+the variables a formulation declares on the solve copy only; the persisted
+solution carries them (see :doc:`../how-to/stepper`).
 
 ----
 
@@ -467,8 +478,12 @@ monee's back-ends pass their own preset options to each solver:
   Gurobi's default MIP gap) and ``limits/time=300``, so an exploratory MILP
   returns its incumbent once the relative gap closes to 0.01 percent instead
   of grinding on the optimality proof. Override per call with the
-  ``solver_options`` keyword, which every ``run_*`` helper forwards to the
-  backend:
+  ``solver_options`` keyword, which ``run_energy_flow``,
+  ``run_energy_flow_optimization``, ``run_timeseries`` and the ``Stepper``
+  forward to the backend. ``run_multi_period`` takes it too on the Pyomo
+  back-end, or ``PyomoMultiPeriodSolver(name, solver_options)``; there the
+  options go to the solver as given, without the presets (``run_mpc`` does
+  not take it):
 
   .. code-block:: python
 
@@ -485,11 +500,38 @@ monee's back-ends pass their own preset options to each solver:
   ``termination_condition="optimal"`` (the incumbent meets the requested
   tolerance, as Gurobi reports at ``MIPGap``); a time limit that still found
   an incumbent reports ``"aborted"`` / ``"maxTimeLimit"``, so scripts can
-  tell a tolerance stop from a real timeout.
+  tell a tolerance stop from a real timeout. A time limit without an
+  incumbent reports the same status with ``success=False``; it says nothing
+  about feasibility. ``result.solver_stats`` holds ``obj``, the dual
+  ``bound`` and the relative ``gap`` in both cases (NaN where the solver has
+  none, e.g. ``obj`` without an incumbent). A multi-period solve stopped at a
+  limit returns its incumbent the same way, with ``success=True``, instead of
+  raising.
 - gurobipy: the native back-end runs with ``MIPGap=1e-3`` and
   ``TimeLimit=300`` (``DEFAULT_GUROBI_PARAMS`` in ``monee.solver.gurobipy``).
   Pass ``GurobipySolver(params={...})`` to merge in any other Gurobi
-  parameter.
+  parameter, or the per-call ``solver_options`` keyword as above (merged over
+  the instance parameters; ``None`` drops a key), e.g.
+  ``solver="gurobi", solver_options={"TimeLimit": 30}``. Gurobi can end a
+  non-convex solve with status OPTIMAL while its incumbent lies far outside
+  ``MIPGap`` and ``MIPGapAbs`` of its own final bound; monee reports a solve
+  whose gap exceeds ten times that tolerance as ``"warning"`` /
+  ``"feasible"``. The relative tolerance is taken of the larger of
+  ``|objective|`` and the largest objective coefficient (the cost of one unit
+  of the dearest decision), so an optimum near zero is not called unproven
+  for a gap that is tiny on the objective's own scale, and an objective
+  written in small units is checked as strictly as one in large units. A
+  large penalty coefficient widens the tolerance in the same proportion; the
+  guard is a check for gross false optima, not a certificate of ``MIPGap``.
+  A gap slightly above the tolerance stays ``"optimal"``:
+  Gurobi stops on the gap of its presolved model, and mapping the incumbent
+  back can widen the reported gap. ``result.solver_stats`` holds the
+  objective, bound and gap.
+- pyscipopt: some SCIP builds start OpenMP threads (about one per core) in
+  every solve. Several solves in parallel processes then oversubscribe the
+  machine, and with ``timing/clocktype=1`` a CPU-time limit counts every
+  thread, so it stops after a fraction of the wall time. Set
+  ``OMP_NUM_THREADS=1`` before the worker processes start.
 
 IPOPT's default monotone barrier is sensitive to the starting point: on a model
 that is perfectly feasible it can still fail the step computation or the
@@ -498,7 +540,37 @@ CasADi back-end therefore retries a solve that ends on anything other than
 ``Solve_Succeeded`` once with ``ipopt.mu_strategy=adaptive``, logs that it did,
 and keeps the better of the two outcomes. A solve that only reaches the
 acceptable level after the retry is reported with
-``solver_status="warning"``.
+``solver_status="warning"``. A simulation (a square solve) can end with
+``Feasible_Point_Found``: IPOPT solved the equations in its restoration
+phase, which is the solution of a square system, so the result has
+``success=True``, ``solver_status="warning"`` and ``result.residuals``
+confirms the point. In a single-period or timeseries solve, a variable
+bounded on one side only that no constraint and no objective term mentions
+is fixed at its start value before IPOPT runs; left free, the barrier
+pushes it towards infinity.
+
+The starting point also decides *which* optimum IPOPT finds. An optimization
+on the CasADi back-end therefore first solves the network as a simulation at
+its current setpoints and starts IPOPT there (``start="simulation"``, the
+default of ``CasADiSolver`` and of the per-call keyword); if that simulation,
+or IPOPT from its point, does not converge, the solve falls back to the
+formulations' flat seeds (``start="flat"``), and
+``result.solver_stats["start"]`` says which start was used,
+``solver_stats["start_fallback"]`` why a simulation start fell back
+(``"simulation_failed"`` or ``"optimization_failed"``, else ``None``), and
+``solver_stats["start_s"]`` how long the start simulation took (included in
+``solve_s``). The start simulation runs the usual retry chain, so one that
+does not converge costs up to four IPOPT solves (first attempt, adaptive
+retry, and both again from a consistent pipe-flow start) before the flat
+start; pass ``start="flat"`` where that cost matters. The flat start
+puts every pipe at zero flow, where an idle pipe delivers water at ground
+temperature: on district heating networks IPOPT then often stops with pipes
+idle and a penalised slack covering the losses. A better start is no
+certificate: ``Solve_Succeeded`` means a local optimum. Solving once with
+each start is a cheap test, since two different objectives prove that the
+problem has several local optima; only a global solver (``solver="scip"`` on
+``formulation="nonconvex_miqcqp"``) certifies the optimum, see
+:doc:`../tutorials/mes_local_optima`.
 
 ----
 
@@ -612,7 +684,9 @@ result as ``result.infeasibility_report``. The GEKKO back-end raises a
 :class:`~monee.solver.GekkoSolveError` carrying a parsed APMonitor report in its
 ``.report`` attribute. The native gurobipy back-end attaches a
 :class:`~monee.solver.gurobipy.GurobiIISReport` (the irreducible inconsistent
-subsystem from ``computeIIS``) to ``result.infeasibility_report``. The CasADi
+subsystem from ``computeIIS``) to ``result.infeasibility_report``;
+``GurobipySolver(iis=False)`` skips that computation, which on a large
+non-convex model can take far longer than the solve. The CasADi
 back-end attaches a :class:`~monee.solver.casadi.CasADiFailureReport` with the
 IPOPT return status to the same attribute (and raises the same text under
 ``strict=True``). See

@@ -8,8 +8,9 @@ Packages are organised by optimization class first, sector second:
   fixed-flow heat exchanger).
 * ``miqcqp.convex`` - certifiable relaxations (branch-flow MISOCP,
   epigraph-relaxed Weymouth).
-* ``miqcqp.nonconvex`` - exact quadratic models for global solvers
-  (exact branch flow, exact Weymouth, bilinear Darcy-Weisbach).
+* ``miqcqp.nonconvex`` - quadratic models for global solvers (exact branch
+  flow, exact Weymouth, bilinear Darcy-Weisbach with epigraph-relaxed
+  hydraulics).
 
 Sector constants and the sector-complete bundles
 (:data:`SMOOTH_NLP_FORMULATION`, :data:`CONVEX_MIQCQP_FORMULATION`,
@@ -42,6 +43,7 @@ from .bundles import (
     make_gas_nlp_formulation,
     make_heat_convex_milp_formulation,
     make_heat_nlp_formulation,
+    make_heat_nonconvex_miqcqp_formulation,
     make_heat_nonconvex_pwl_formulation,
     make_smooth_nlp_formulation,
 )
@@ -83,6 +85,7 @@ __all__ = [
     "HEAT_NONCONVEX_MIQCQP_FORMULATION",
     "make_heat_nlp_formulation",
     "make_heat_convex_milp_formulation",
+    "make_heat_nonconvex_miqcqp_formulation",
     "make_heat_nonconvex_pwl_formulation",
     "orient_unidirectional_water_pipes",
     # bundles

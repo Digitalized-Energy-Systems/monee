@@ -17,18 +17,25 @@ from monee.model import (
     ExtPowerGrid,
     GenericModel,
     HeatExchanger,
+    HeatLoad,
     Intermediate,
     IntermediateEq,
     MultiGridBranchModel,
     MultiGridCompoundModel,
+    MultiGridNodeModel,
     Network,
     Node,
     PostProcess,
+    PowerLoad,
+    Sink,
     Var,
     WaterPipe,
 )
-from monee.model.child import GridFormingMixin
-from monee.model.grid import GasGrid, PowerGrid, WaterGrid
+from monee.model.branch import hx_is_consuming
+from monee.model.child import GridFormingMixin, _is_series_pinned
+from monee.model.formulation.miqcqp.convex.gas import restore_exact_weymouth
+from monee.model.formulation.miqcqp.nonconvex.heat import restore_exact_heat_pressures
+from monee.model.grid import KGPS_KWHPERKG_TO_MW, GasGrid, PowerGrid, WaterGrid
 from monee.model.node import Junction
 from monee.problem.core import OptimizationProblem
 
@@ -179,6 +186,15 @@ class SolverResult:
     returning them. The how-to/diagnose_infeasibility docs page explains each
     category.
 
+    Solver statistics
+    -----------------
+    ``solver_stats`` holds back-end figures of the solve: the gurobipy backend
+    reports ``obj``, ``bound``, ``gap``, ``runtime_s``, ``status`` and
+    ``nodes`` (NaN where Gurobi has none), Pyomo ``obj``, ``bound`` and
+    ``gap`` (NaN where the solver has none, e.g. ``obj`` after a time limit
+    without an incumbent), CasADi ``iters``, ``build_s`` and ``solve_s``;
+    other back-ends leave it empty.
+
     Termination metadata
     --------------------
     ``solver_status`` and ``termination_condition`` mirror the Pyomo
@@ -203,6 +219,18 @@ class SolverResult:
     A ``regulation`` column that misses [0, 1] by at most
     :data:`REGULATION_NOISE_FLOOR` is snapped onto the bound in ``dataframes``;
     the component itself keeps the solver's own value.
+
+    Dropped islands
+    ---------------
+    ``dropped_islands`` lists, as frozensets of node ids, the islands the solve
+    excluded because they hold no slack or source (no ``ExtPowerGrid`` /
+    ``ExtHydrGrid``, nor a grid-forming child under islanding). Their
+    components appear as NaN/ignored in the frames, a coupler with a port in
+    one is switched off (its control node reports no input), and the
+    ``pruned`` warning names them all. ``dropped_demand`` gives, in the same
+    order, ``{component label: MW}`` of the demand each island leaves
+    unserved (setpoint times regulation; gas at the grid's heating value),
+    which the ``pruned`` warning totals. The solve still succeeds.
 
     Frame index
     -----------
@@ -230,6 +258,9 @@ class SolverResult:
     aux_objective: float | None = None
     residuals: float | None = None
     warnings: list = field(default_factory=list)
+    solver_stats: dict = field(default_factory=dict)
+    dropped_islands: list = field(default_factory=list)
+    dropped_demand: list = field(default_factory=list)
 
     def __post_init__(self):
         _clamp_regulation_noise(self.dataframes)
@@ -585,14 +616,14 @@ class SolverInterface(ABC):
         """Evaluate user-defined temporal constraints from the optimization problem."""
         if optimization_problem is None:
             return
-        constraints = optimization_problem.constraints
-        if constraints is None or not constraints.has_temporal:
-            return
-        eqs = constraints.all_temporal(
-            network, temporal_state, period_index=period_index
-        )
-        if eqs:
-            self._add_equations(solver_obj, filter_intermediate_eqs(eqs))
+        for constraints in optimization_problem._constraint_sets():
+            if not constraints.has_temporal:
+                continue
+            eqs = constraints.all_temporal(
+                network, temporal_state, period_index=period_index
+            )
+            if eqs:
+                self._add_equations(solver_obj, filter_intermediate_eqs(eqs))
 
 
 def as_iter(possible_iter):
@@ -777,14 +808,10 @@ class OperatorEquationAssembly:
         optimization_problem,
         period_index=None,
     ):
-        if optimization_problem.constraints is not None and (
-            not optimization_problem.constraints.empty
-        ):
+        for constraints in optimization_problem._constraint_sets():
             m.Equations(
                 filter_bool_eqs(
-                    optimization_problem.constraints.all(
-                        network, period_index=period_index
-                    ),
+                    constraints.all(network, period_index=period_index),
                     context="optimization problem constraint",
                 )
             )
@@ -1040,21 +1067,42 @@ def pin_floating_hydraulic_gauges(network: Network, ignored_nodes):
                 model.pressure_squared_pu = Const(nominal**2)
 
 
+def _island_heat_reference_node(network: Network, island):
+    """Return the id of an island node whose temperature a grid-forming child
+    pins (a constant after the child overwrites, or a series-fixed Var), or
+    ``None``. A reference left free (``pin_temperature=False``, a non-leading
+    grid-forming source) is not a heat slack."""
+    for nid in island:
+        node = network.node_by_id(nid)
+        childs = network.childs_by_ids(node.child_ids)
+        if not any(isinstance(c.model, GridFormingMixin) and c.active for c in childs):
+            continue
+        t_pu = getattr(node.model, "t_pu", None)
+        if not isinstance(t_pu, Var) or _is_series_pinned(t_pu):
+            return nid
+    return None
+
+
 def mark_heat_balance_slacks(network: Network, ignored_nodes):
-    """Mark one grid-forming reference node per energized heat island so its
-    (dependent) nodal heat balance is dropped - the heat carrier's slack,
+    """Mark one temperature-pinned reference node per energized heat island so
+    its (dependent) nodal heat balance is dropped - the heat carrier's slack,
     mirroring the free mass-flow / angle slack the other carriers already have.
 
-    The nodal heat balances over a connected island are linearly dependent (one
-    is redundant); the grid-forming node absorbs the imbalance. Islands are
-    connected components of the active water subgraph; references are
-    ``GridFormingMixin`` children, matching the islanding extension's criterion.
+    Pinning the reference temperature removes one unknown, so one of the
+    island's nodal heat balances is redundant; the pinned node absorbs the
+    imbalance. A reference whose temperature stays free keeps its balance:
+    dropping it would leave that temperature undetermined and turn the node
+    into an unlimited heat source/sink at a floating temperature, where the
+    docs promise ``pin_temperature=False`` lets the temperature follow the
+    energy balance. Islands are connected components of the active water
+    subgraph; references are ``GridFormingMixin`` children, matching the
+    islanding extension's criterion. Runs after the child overwrites.
     """
     heat_ids = _carrier_node_ids(network, ignored_nodes, WaterGrid)
     if not heat_ids:
         return
     for island in _carrier_islands(network, heat_ids):
-        ref = _island_grid_forming_node(network, island)
+        ref = _island_heat_reference_node(network, island)
         if ref is not None:
             network.node_by_id(ref).model._drop_heat_balance = True
 
@@ -1120,6 +1168,18 @@ def mark_he_flow_prescription(network: Network, ignored_nodes):  # NOSONAR
         )
 
 
+def sync_compounds(network: Network) -> None:
+    """Push each compound's attributes onto its sub-components
+    (:meth:`~monee.model.core.CompoundModel.sync`): a compound attribute set
+    after ``create()`` (e.g. ``compound.model.regulation = 0``) is otherwise
+    only a build-time seed, which the timeseries driver syncs per step but a
+    single solve never saw. Only attributes the compound changed since it last
+    wrote them are pushed, so a value set on the sub-component itself (e.g. a
+    node series on a control node) is kept."""
+    for compound in network.compounds:
+        compound.model.sync()
+
+
 def prepare_solve_network(  # NOSONAR
     input_network: Network,
     optimization_problem=None,
@@ -1129,10 +1189,10 @@ def prepare_solve_network(  # NOSONAR
 ):
     """Backend-agnostic solve-time network preparation.
 
-    Copies *input_network*, runs each extension's ``prepare``, attaches the
-    effective formulations, locates the islanding config, computes the ignored
-    nodes (and pre-marks ignored components) and finally applies the
-    optimization problem. Returns ``(network, ignored_nodes, islanding_config)``.
+    Copies *input_network*, syncs its compounds, runs each extension's
+    ``prepare``, attaches the effective formulations, locates the islanding
+    config, computes the ignored nodes (and pre-marks ignored components) and
+    finally applies the optimization problem. Returns ``(network, ignored_nodes, islanding_config)``.
 
     The ignored-node computation runs when there is no optimization problem or
     ``exclude_unconnected_nodes`` is set; ``optimization_problem._apply`` runs
@@ -1145,6 +1205,7 @@ def prepare_solve_network(  # NOSONAR
     from monee.model.formulation.registry import attach_formulations
 
     network = input_network.copy()
+    sync_compounds(network)
     # Read by the islanding extension: injection gating / the energisation
     # objective only apply to plain flow solves - an optimization problem
     # brings its own shedding vars and runs _apply after prepare.
@@ -1161,14 +1222,20 @@ def prepare_solve_network(  # NOSONAR
     )
     ignored_nodes: set = set()
     if optimization_problem is None or exclude_unconnected_nodes:
-        ignored_nodes = find_ignored_nodes(network, islanding_config)
+        ignored_nodes = find_ignored_nodes(
+            network,
+            islanding_config,
+            switchable_backup=getattr(
+                optimization_problem, "_promotes_backup_lines", False
+            ),
+        )
         if ignored_nodes:
             mark_ignored_components(network, ignored_nodes)
             described = describe_pruning(network, ignored_nodes)
             if described is not None:
                 _warnings.warn(described[0], stacklevel=2)
     if optimization_problem is not None:
-        optimization_problem._apply(network)
+        optimization_problem._apply(network, source=input_network._caller)
     return network, ignored_nodes, islanding_config
 
 
@@ -1195,7 +1262,12 @@ def finalize_solution(
     nodes, branches, compounds, network: Network, input_network: Network
 ) -> dict[str, float]:
     """Post-solve trio: evaluate post-processes, persist solved values back into
-    *input_network* (warm start) and return the bound-violation report."""
+    *input_network* (warm start) and return the bound-violation report. A slack
+    gas or water epigraph is first replaced by the exact state
+    (:func:`~monee.model.formulation.miqcqp.convex.gas.restore_exact_weymouth`,
+    :func:`~monee.model.formulation.miqcqp.nonconvex.heat.restore_exact_heat_pressures`)."""
+    restore_exact_weymouth(network)
+    restore_exact_heat_pressures(network)
     apply_post_process_all(nodes, branches, compounds, network)
     persist_solution(network, input_network)
     return compute_bound_violations(nodes, branches, compounds, network)
@@ -1233,10 +1305,12 @@ def finalize_failed_solution(
     pre-solve values back from the untouched *input_network* instead of
     persisting them (which would clobber warm starts and carried storage
     state), then evaluate post-processes and return the bound-violation
-    report."""
+    report (without duty shortfalls: pre-solve values are no dispatch)."""
     persist_solution(input_network, network)
     apply_post_process_all(nodes, branches, compounds, network)
-    return compute_bound_violations(nodes, branches, compounds, network)
+    return compute_bound_violations(
+        nodes, branches, compounds, network, heat_duty=False
+    )
 
 
 def inject_vars(inject_fn, nodes, branches, compounds, network, ignored_nodes):
@@ -1255,7 +1329,8 @@ def inject_vars(inject_fn, nodes, branches, compounds, network, ignored_nodes):
     the solve depends on and, on a multi-energy compound, IPOPT's flat start
     with it. An optimisation solve is well posed with them, and dropping them
     there only reshuffles the variable order, moving which local optimum a
-    nonconvex solve reaches.
+    nonconvex solve reaches (CasADi fixes the one-sided ones instead, see
+    ``casadi._assemble_nlp_vectors``).
     """
     prune = getattr(network, "_solve_simulation", False)
     _inject_branches(inject_fn, branches, network, ignored_nodes, prune)
@@ -1405,6 +1480,21 @@ def _copy_var_values(src, dst) -> None:
                 if not hasattr(dst_attr, "_start_value"):
                     dst_attr._start_value = dst_attr.value
                 dst_attr.value = val.value
+    # Formulation Vars (signed flows, junction pressures, ...) are re-declared
+    # at seed values by ``ensure_var`` on every solve and have no counterpart on
+    # the caller's model, so their solved values travel here; a warm start that
+    # left them at their seeds is inconsistent (see attach_formulations).
+    solved = {
+        **getattr(dst, "_solved_values", {}),
+        **getattr(src, "_solved_values", {}),
+        **{
+            key: val.value
+            for key, val in src.__dict__.items()
+            if isinstance(val, Var) and not _is_nan_value(val.value)
+        },
+    }
+    if solved:
+        dst._solved_values = solved
 
 
 def persist_solution(solved_copy: Network, original: Network) -> None:
@@ -1462,11 +1552,11 @@ def _he_duty_shortfall(model, tol: float) -> tuple[float, float] | None:
 
 
 def compute_bound_violations(  # NOSONAR
-    nodes, branches, compounds, network, tol: float = 1e-6
+    nodes, branches, compounds, network, tol: float = 1e-6, heat_duty: bool = True
 ) -> dict[str, float]:
     """``{"<Type>.<id>.<attr>": magnitude}`` for Var.value violations beyond *tol*,
-    plus ``<attr> == "q_mw_delivered_shortfall"`` entries for fixed-duty heat
-    exchangers that did not reach their setpoint."""
+    plus (with ``heat_duty``) ``<attr> == "q_mw_delivered_shortfall"`` entries
+    for fixed-duty heat exchangers that did not reach their setpoint."""
     violations: dict[str, float] = {}
 
     def _check(model, label: str) -> None:
@@ -1484,7 +1574,7 @@ def compute_bound_violations(  # NOSONAR
     for branch in branches:
         label = f"{type(branch.model).__name__}.{branch.id}"
         _check(branch.model, label)
-        if isinstance(branch.model, HeatExchanger):
+        if heat_duty and isinstance(branch.model, HeatExchanger):
             duty_gap = _he_duty_shortfall(branch.model, tol)
             if duty_gap is not None:
                 shortfall, duty = duty_gap
@@ -1523,6 +1613,12 @@ _BOUND_SKIP_ATTRS = frozenset({"regulation", "on_off", "direction"})
 _NODE_BOUND_ATTRS = frozenset(
     {"vm_pu", "t_pu", "pressure_pu", "vm_pu_squared", "pressure_squared_pu"}
 )
+# A gas junction inherits t_pu from Junction, but no gas formulation uses it:
+# in optimisation it is a free placeholder that solvers park at a bound.
+_GAS_NODE_BOUND_ATTRS = _NODE_BOUND_ATTRS - {"t_pu"}
+# A coupler control node inherits Bus voltages that no equation reads: the power
+# side enters through lossless transfer branches.
+_COUPLER_NODE_BOUND_ATTRS = _NODE_BOUND_ATTRS - {"vm_pu", "vm_pu_squared"}
 
 
 def _val(v) -> float | None:
@@ -1751,12 +1847,26 @@ def _relaxation_flow_floor(branch) -> float:
     return _RELAXATION_FLOW_FLOOR_ABS
 
 
+_HEAT_RELAXATION_ADVICE = (
+    "Exact water pressures are restored after the solve only on pressure "
+    "islands whose pipes form a tree with one pinned pressure; on this island "
+    "the pressure drops stay relaxed (too large) and, on a meshed island, the "
+    "flow split with its temperatures and losses is not physical either. "
+    "Re-solve with "
+    "formulation='heat_nlp' (or 'smooth_nlp') for exact hydraulics"
+)
+
+
 def _relaxation_advice(solver_used) -> str:
     used = (solver_used or "").lower()
     if used in _INTEGRALITY_ENFORCING_SOLVERS:
         return (
-            f"The relaxation stayed slack even under solver='{used}'; solve "
-            "with formulation='smooth_nlp' / 'gas_nlp' for exact physics"
+            f"The relaxation stayed slack even under solver='{used}' and its "
+            "exact state could not be restored after the solve (that needs a "
+            "gas island bounded by pipes only, with exactly one pinned pressure "
+            "and no linepack, whose exact state keeps the pressure bounds); "
+            "re-solve with formulation='gas_nonconvex_miqcqp' (exact Weymouth, "
+            "same solver)"
         )
     return (
         "Solve with a MIQCQP solver (e.g. solver='scip') or with "
@@ -1764,36 +1874,97 @@ def _relaxation_advice(solver_used) -> str:
     )
 
 
+def _epigraph_flow(model, flow) -> float:
+    """The larger of the net flow and the flow the epigraph's squared flow
+    implies: a slack epigraph on an idle pipe is a pressure drop at zero flow,
+    not noise."""
+    squared = (_val(getattr(model, "mass_flow_pos_kgs_squared", None)) or 0.0) - (
+        _val(getattr(model, "mass_flow_neg_kgs_squared", None)) or 0.0
+    )
+    return max(abs(flow), math.sqrt(abs(squared)))
+
+
 def _relaxation_entry(network, solver_used=None) -> ResultWarning | None:
     """Worst untight convex-relaxation gap, or ``None``.
 
-    A branch whose net flow magnitude is below 0.1% of its carrier's
+    A branch whose net flow magnitude, and the one its epigraph's squared flow
+    implies, are below 0.1% of its carrier's
     ``max_mass_flow_kgs`` (0.02 kg/s when the grid has no cap) is skipped:
     the gap is relative and meaningless at negligible flow. The finding
     still fires whenever the flow exceeds that floor and the gap exceeds
     the formulation's ``RELAXATION_GAP_TOL``; the advice never recommends
     the solver that produced the result.
     """
-    worst_id, worst_gap, tol = None, 0.0, None
+    worst, worst_gap, tol = None, 0.0, None
     for branch in network.branches:
         formulation = getattr(branch, "formulation", None)
         gap_of = getattr(formulation, "relaxation_gap", None)
         if gap_of is None:
             continue
         flow = _val(getattr(branch.model, "mass_flow_kgs", None))
-        if flow is not None and abs(flow) < _relaxation_flow_floor(branch):
+        if flow is not None and _epigraph_flow(
+            branch.model, flow
+        ) < _relaxation_flow_floor(branch):
             continue
         gap = gap_of(branch.model)
         if gap > worst_gap:
-            worst_id, worst_gap, tol = branch.id, gap, formulation.RELAXATION_GAP_TOL
+            worst, worst_gap, tol = branch, gap, formulation.RELAXATION_GAP_TOL
     if tol is None or worst_gap <= tol:
         return None
+    advice = (
+        _HEAT_RELAXATION_ADVICE
+        if isinstance(worst.grid, WaterGrid)
+        else _relaxation_advice(solver_used)
+    )
     return ResultWarning(
         "relaxation",
         f"convex relaxation not tight: {100 * worst_gap:.1f}% epigraph gap "
-        f"(tolerance {100 * tol:.1f}%). {_relaxation_advice(solver_used)}",
-        component=f"branch {worst_id}",
+        f"(tolerance {100 * tol:.1f}%). {advice}",
+        component=f"branch {worst.id}",
         value=worst_gap,
+    )
+
+
+def _worst_slack(network, method):
+    """``(branch id, slack, tolerance)`` of the largest ``formulation.<method>
+    (branch, network)`` over the branches, ``(None, 0.0, None)`` without any."""
+    worst_id, worst_slack, tol = None, 0.0, None
+    for branch in network.branches:
+        formulation = getattr(branch, "formulation", None)
+        slack_of = getattr(formulation, method, None)
+        if slack_of is None:
+            continue
+        slack = slack_of(branch, network)
+        if slack > worst_slack:
+            worst_id, worst_slack, tol = (
+                branch.id,
+                slack,
+                formulation.RELAXATION_GAP_TOL,
+            )
+    return worst_id, worst_slack, tol
+
+
+def _cone_relaxation_entry(network) -> ResultWarning | None:
+    """Worst branch-flow SOC-cone slack on a resistive branch, or ``None``.
+
+    The ``r * ell`` loss term prices these cones, so unlike
+    :func:`_uncertified_relaxation_entry` a slack one is a finding about the
+    physics: the reported state is not AC-feasible."""
+    worst_id, worst_slack, tol = _worst_slack(network, "relaxation_slack")
+    if tol is None or worst_slack <= tol:
+        return None
+    return ResultWarning(
+        "relaxation",
+        f"branch-flow SOC relaxation not tight: {100 * worst_slack:.1f}% cone "
+        f"gap (tolerance {100 * tol:.1f}%), so the reported flows, losses and "
+        "voltages are not AC-feasible. The relaxation is exact on a radial "
+        "network whose objective rewards lower losses; a surplus the network "
+        "must absorb (must-run injection, capped export) is burned in "
+        "fictitious losses instead, and on a low-resistance branch r * ell can "
+        "sit below the MIP gap. Re-solve with formulation='el_nonconvex_miqcqp' "
+        "(exact, same solver) or 'el_nlp' (AC, IPOPT)",
+        component=f"branch {worst_id}",
+        value=worst_slack,
     )
 
 
@@ -1808,19 +1979,7 @@ def _uncertified_relaxation_entry(network) -> ResultWarning | None:
     violation, but it does mean the branch certifies no exactness and its
     derived reports are meaningless, so it is surfaced rather than hidden.
     """
-    worst_id, worst_slack, tol = None, 0.0, None
-    for branch in network.branches:
-        formulation = getattr(branch, "formulation", None)
-        slack_of = getattr(formulation, "uncertified_relaxation_slack", None)
-        if slack_of is None:
-            continue
-        slack = slack_of(branch, network)
-        if slack > worst_slack:
-            worst_id, worst_slack, tol = (
-                branch.id,
-                slack,
-                formulation.RELAXATION_GAP_TOL,
-            )
+    worst_id, worst_slack, tol = _worst_slack(network, "uncertified_relaxation_slack")
     if tol is None or worst_slack <= tol:
         return None
     return ResultWarning(
@@ -1845,6 +2004,8 @@ _PRUNE_RULE_HEAT_ONLY = (
     "pipe or mass-flow child there is no enthalpy stream to balance the heat "
     "against"
 )
+_PRUNE_RULE_CUT_COUPLER = "coupler switched off, a port lies in an excluded island"
+_PRUNE_RULE_NODE_OFF = "its node is switched off"
 _PRUNE_MAX_LABELS = 8
 
 
@@ -1864,7 +2025,17 @@ def describe_pruning(network, ignored_nodes) -> tuple[str, int] | None:
     ]
     pruned_branches = [b for b in network.branches if b.active and b.ignored]
     pruned_childs = [c for c in network.childs if c.active and c.ignored]
-    total = len(pruned_nodes) + len(pruned_branches) + len(pruned_childs)
+    cut_couplers = [
+        c
+        for c in network.compounds
+        if c.active and set(c.connected_to.values()) & set(ignored_nodes)
+    ]
+    total = (
+        len(pruned_nodes)
+        + len(pruned_branches)
+        + len(pruned_childs)
+        + len(cut_couplers)
+    )
     if total == 0:
         return None
 
@@ -1887,6 +2058,8 @@ def describe_pruning(network, ignored_nodes) -> tuple[str, int] | None:
     by_rule: dict[str, list[str]] = {}
     for comp in pruned_nodes + pruned_childs + pruned_branches:
         by_rule.setdefault(rule_of(comp), []).append(_component_label(comp))
+    for comp in cut_couplers:
+        by_rule.setdefault(_PRUNE_RULE_CUT_COUPLER, []).append(_component_label(comp))
     parts = []
     for rule, labels in by_rule.items():
         shown = ", ".join(labels[:_PRUNE_MAX_LABELS])
@@ -1900,7 +2073,67 @@ def describe_pruning(network, ignored_nodes) -> tuple[str, int] | None:
         "reports this before solving; the how-to/diagnose_infeasibility docs "
         "page explains the pruning rules"
     )
+    for island, demand in zip(
+        getattr(network, "_dropped_islands", ()),
+        getattr(network, "_dropped_demand", ()),
+    ):
+        if demand:
+            message += ". " + _unserved_island_text(network, island, demand)
     return message, total
+
+
+def _unserved_island_text(network, island, demand) -> str:
+    def shown(labels):
+        text = ", ".join(labels[:_PRUNE_MAX_LABELS])
+        extra = len(labels) - _PRUNE_MAX_LABELS
+        return text + (f" and {extra} more" if extra > 0 else "")
+
+    nodes = shown([_component_label(network.node_by_id(n)) for n in sorted(island)])
+    loads = shown([f"{label} {mw:.4g} MW" for label, mw in demand.items()])
+    return (
+        f"The island {nodes} leaves {sum(demand.values()):.4g} MW of demand "
+        f"unserved: {loads}"
+    )
+
+
+def _island_demand_mw(network, island) -> dict:
+    """``{component label: MW}`` of the demand a dropped *island* leaves
+    unserved (see ``SolverResult.dropped_demand``)."""
+    demand = {}
+    for node_id in island:
+        node = network.node_by_id(node_id)
+        for child in network.childs_by_ids(node.child_ids):
+            mw = _demand_mw(child.model, node.grid) if child.active else 0.0
+            if mw > 0:
+                demand[_component_label(child)] = mw
+    for branch in network.branches:
+        if (
+            branch.active
+            and hx_is_consuming(branch.model)
+            and {branch.from_node_id, branch.to_node_id} <= island
+        ):
+            mw = branch.model.q_mw_set * (_val(branch.model.regulation) or 0.0)
+            if mw > 0:
+                demand[_component_label(branch)] = mw
+    return demand
+
+
+def _demand_mw(model, grid) -> float:
+    # a charging storage or a solved shunt also holds a positive p_mw
+    if not isinstance(model, (PowerLoad, HeatLoad, Sink)):
+        return 0.0
+    regulation = _val(getattr(model, "regulation", 1)) or 0.0
+    for attr in ("p_mw", "q_mw_heat", "mass_flow_kgs"):
+        setpoint = _val(getattr(model, attr, None))
+        if setpoint is None or setpoint <= 0:
+            continue
+        if attr == "mass_flow_kgs":
+            # a water sink is a hydraulic boundary, not a demand
+            if not isinstance(grid, GasGrid):
+                return 0.0
+            setpoint *= KGPS_KWHPERKG_TO_MW * grid.higher_heating_value_kwh_per_kg
+        return setpoint * regulation
+    return 0.0
 
 
 def _pruned_entry(network, ignored_nodes) -> ResultWarning | None:
@@ -1995,16 +2228,58 @@ def _bound_entries(network, ignored_nodes) -> list[ResultWarning]:
     for node in network.nodes:
         if ignore_node(node, network, ignored_nodes):
             continue
+        if isinstance(node.grid, GasGrid):
+            attrs = _GAS_NODE_BOUND_ATTRS
+        elif isinstance(node.model, MultiGridNodeModel):
+            attrs = _COUPLER_NODE_BOUND_ATTRS
+            # an idle unit passes no water, so its temperature is free
+            regulation = _val(getattr(node.model, "regulation", None))
+            if regulation is not None and abs(regulation) <= 1e-6:
+                attrs = attrs - {"t_pu"}
+        else:
+            attrs = _NODE_BOUND_ATTRS
         entries += _model_bound_entries(
-            node.model,
-            f"{type(node.model).__name__}.{node.id}",
-            attrs=_NODE_BOUND_ATTRS,
+            node.model, f"{type(node.model).__name__}.{node.id}", attrs=attrs
         )
         for child in network.childs_by_ids(node.child_ids):
             if not ignore_child(child, ignored_nodes):
                 entries += _model_bound_entries(
                     child.model, f"{type(child.model).__name__}.{child.id}"
                 )
+    return entries
+
+
+# Liquid-water band of a heat network in K (0 to 200 degC). The nodal model
+# itself has no physical temperature limit, only the loose t_pu Var box.
+_WATER_T_PLAUSIBLE_K = (273.15, 473.15)
+
+
+def _water_temperature_entries(network, ignored_nodes) -> list[ResultWarning]:
+    lo, hi = _WATER_T_PLAUSIBLE_K
+    entries = []
+    for node in network.nodes:
+        if not isinstance(node.grid, WaterGrid) or ignore_node(
+            node, network, ignored_nodes
+        ):
+            continue
+        t_pu = _val(getattr(node.model, "t_pu", None))
+        if t_pu is None:
+            continue
+        t_k = t_pu * node.grid.t_ref_k
+        if lo <= t_k <= hi:
+            continue
+        entries.append(
+            ResultWarning(
+                "temperature",
+                f"water temperature {t_k - 273.15:.1f} degC lies outside "
+                "0..200 degC; the nodal heat model has no physical limit, so "
+                "this usually means a heat injection without mass flow (e.g. a "
+                "HeatGenerator at a low-flow junction) or a part of the loop "
+                "whose flows decouple it from every temperature reference",
+                component=f"{type(node.model).__name__}.{node.id}",
+                value=t_k,
+            )
+        )
     return entries
 
 
@@ -2111,8 +2386,8 @@ def uncovered_free_var_entry(reg, m) -> ResultWarning | None:
     used = {s.name() for s in ca.symvar(ca.vertcat(*[c.r for c in m.cons]))}
     # Variables no constraint mentions at all are formulation scratch symbols
     # (e.g. an unused squared-voltage alias); counting them would fire on every
-    # plain optimization-mode flow.
-    n_constrained = sum(1 for r in reg if r["sx"].name() in used)
+    # plain optimization-mode flow. A Var with equal bounds is fixed.
+    n_constrained = sum(1 for r in reg if r["sx"].name() in used and r["lb"] != r["ub"])
     if n_constrained <= n_eq:
         return None
     return ResultWarning(
@@ -2156,6 +2431,17 @@ def reset_validation_summary_counts() -> None:
     _summary_counts.clear()
 
 
+def relaxation_entries(network, solver_used=None) -> list[ResultWarning]:
+    """The ``relaxation`` findings of a solved network: an untight gas or heat
+    epigraph the restore could not replace and slack branch-flow cones."""
+    found = (
+        _relaxation_entry(network, solver_used),
+        _cone_relaxation_entry(network),
+        _uncertified_relaxation_entry(network),
+    )
+    return [entry for entry in found if entry is not None]
+
+
 def _emit_validation_summary(n_findings: int, summary: str) -> None:
     message = (
         f"Result validation: {n_findings} finding(s) ({summary}). Inspect "
@@ -2192,6 +2478,8 @@ def validate_result(  # NOSONAR
     how-to/diagnose_infeasibility docs page explains each category.
     """
     ignored_nodes = ignored_nodes or set()
+    result.dropped_islands = list(getattr(network, "_dropped_islands", ()))
+    result.dropped_demand = list(getattr(network, "_dropped_demand", ()))
     entries: list[ResultWarning] = list(extra_warnings or [])
     if result.success:
         entries += _carrier_balance_entries(network, ignored_nodes)
@@ -2199,13 +2487,11 @@ def validate_result(  # NOSONAR
             _served_delta_entries(network, ignored_nodes, result.violations),
             "served_delta",
         )
-        relaxation = _relaxation_entry(network, result.solver_used)
-        if relaxation is not None:
-            entries.append(relaxation)
-        uncertified = _uncertified_relaxation_entry(network)
-        if uncertified is not None:
-            entries.append(uncertified)
+        entries += relaxation_entries(network, result.solver_used)
         entries += _capped(_bound_entries(network, ignored_nodes), "bound_active")
+        entries += _capped(
+            _water_temperature_entries(network, ignored_nodes), "temperature"
+        )
         pruned = _pruned_entry(network, ignored_nodes)
         if pruned is not None:
             entries.append(pruned)
@@ -2341,17 +2627,30 @@ def ignore_compound(compound, ignored_nodes):
     return ig
 
 
-def generate_real_topology(nx_net):
+def generate_real_topology(nx_net, switchable_backup: bool = False):
+    """Copy of *nx_net* without what cannot carry flow: inactive nodes, inactive
+    branches and branches pinned open (``on_off == 0``). With
+    *switchable_backup* a ``backup=True`` branch stays, since the optimization
+    problem promotes its ``on_off`` to a decision only after pruning."""
     net_copy = nx_net.copy()
     # keys=True targets the exact parallel edge - not always key 0.
     for u, v, key, data in nx_net.edges(keys=True, data=True):
         branch = data["internal_branch"]
+        if (
+            switchable_backup
+            and branch.active
+            and getattr(branch.model, "backup", False)
+        ):
+            continue
         if not branch.active or (
             hasattr(branch.model, "on_off")
             and type(branch.model.on_off) is not Var
             and branch.model.on_off == 0
         ):
             net_copy.remove_edge(u, v, key)
+    net_copy.remove_nodes_from(
+        [n for n, data in nx_net.nodes(data=True) if not data["internal_node"].active]
+    )
     return net_copy
 
 
@@ -2363,7 +2662,7 @@ def remove_cps(network: Network):
     ]
     for comp in relevant_compounds:
         network.remove_compound(comp.id)
-        if "heat_return_node_id" in comp.connected_to:
+        if comp.active and "heat_return_node_id" in comp.connected_to:
             heat_return_node = network.node_by_id(
                 comp.connected_to["heat_return_node_id"]
             )
@@ -2375,7 +2674,9 @@ def remove_cps(network: Network):
             network.remove_branch(branch.id)
 
 
-def find_ignored_nodes(network: Network, islanding_config=None):  # NOSONAR
+def find_ignored_nodes(  # NOSONAR
+    network: Network, islanding_config=None, switchable_backup: bool = False
+):
     """Return node IDs to exclude from the solve.
 
     Default: only ExtPowerGrid/ExtHydrGrid children are "leading". With
@@ -2383,19 +2684,29 @@ def find_ignored_nodes(network: Network, islanding_config=None):  # NOSONAR
     leading for an islanding-enabled carrier.
 
     Both cases use the real topology (active branches, on_off not fixed to 0;
-    switchable on_off Vars stay connected). A component with no leading child
+    switchable on_off Vars stay connected, and so do ``backup=True`` branches
+    when *switchable_backup* says the optimization problem will promote
+    them). A component with no leading child
     can never be energised - the connectivity arcs over its severed branches
     are capped at zero - so keeping it in the solve only leaves unservable
     loads (e.g. an optimization problem's priority floor) that render the
     model infeasible.
+
+    An inactive node is excluded too, together with its children, its branches
+    and every compound attached to it; what it cuts off then has no leading
+    child and is excluded as well.
     """
-    ignored_nodes = set()
-    pruning_rules: dict = {}
+    ignored_nodes = {node.id for node in network.nodes if not node.active}
+    pruning_rules: dict = dict.fromkeys(ignored_nodes, _PRUNE_RULE_NODE_OFF)
     network._pruning_rules = pruning_rules
+    network._dropped_islands = []
+    network._dropped_demand = []
     without_cps = network.copy()
     remove_cps(without_cps)
 
-    topology = generate_real_topology(without_cps._network_internal)
+    topology = generate_real_topology(
+        without_cps._network_internal, switchable_backup=switchable_backup
+    )
 
     components = nx.connected_components(topology)
     for component in components:
@@ -2435,6 +2746,8 @@ def find_ignored_nodes(network: Network, islanding_config=None):  # NOSONAR
                 break
         if not component_leading:
             ignored_nodes.update(component)
+            network._dropped_islands.append(frozenset(component))
+            network._dropped_demand.append(_island_demand_mw(network, component))
             for node_id in component:
                 pruning_rules[node_id] = _PRUNE_RULE_NO_LEAD
 
@@ -2460,12 +2773,22 @@ def find_ignored_nodes(network: Network, islanding_config=None):  # NOSONAR
     # nodes look like childless dead-ends here - but in the real solve the
     # compound re-attaches and carries flow through them. Ports whose grid
     # connection is genuinely gone are still caught by the
-    # connected-component check above.
+    # connected-component check above. The same holds for the power and gas
+    # ends of an active branch coupler (P2G, G2P, P2H/G2H-HG), which
+    # remove_cps strips as well: its injection anchors the end node like a
+    # child would. Its water end is left to the heat-only rule below: the HG
+    # couplers inject heat without mass.
     compound_attachment_node_ids = {
         node_id
         for compound in network.compounds
         if compound.active and isinstance(compound.model, MultiGridCompoundModel)
         for node_id in compound.connected_to.values()
+    } | {
+        node_id
+        for branch in network.branches
+        if branch.active and isinstance(branch.model, MultiGridBranchModel)
+        for node_id in (branch.from_node_id, branch.to_node_id)
+        if not isinstance(network.node_by_id(node_id).grid, WaterGrid)
     }
 
     def _has_real_active_child(int_node):
@@ -2656,24 +2979,37 @@ class StepState(InterStepState):
                 else:
                     self._pos_by_step[dropped_step] = self._dropped + i
 
-    def _network_for_step(self, step: int):
+    def _index_for_step(self, step: int):
         if not self._networks:
             return None
         if step < 0:
-            return self._networks[step] if -step <= len(self._networks) else None
+            return len(self._networks) + step if -step <= len(self._networks) else None
         # Absolute lookup by recorded step number; dropped/missing -> fallback.
         pos = self._pos_by_step.get(step)
         if pos is None:
             return None
-        return self._networks[pos - self._dropped]
+        return pos - self._dropped
+
+    def _network_for_step(self, step: int):
+        idx = self._index_for_step(step)
+        return None if idx is None else self._networks[idx]
 
     def get(self, component_id, attr: str, step: int = -1, model_type=None):
-        net = self._network_for_step(step)
-        if net is not None:
-            model = _find_model(net, component_id, attr, model_type)
-            if model is not None:
+        """Solved value of *attr* at *step*. A NaN there is the placeholder of
+        a component pruned or islanded at that step (``inject_nans``); its last
+        finite value before it is returned instead, as the warm start keeps it
+        (:func:`_copy_var_values`), so temporal state (storage, linepack, LTC)
+        carries across an outage. Falls back to ``initial_state``."""
+        idx = self._index_for_step(step)
+        if idx is not None:
+            for net in reversed(self._networks[: idx + 1]):
+                model = _find_model(net, component_id, attr, model_type)
+                if model is None:
+                    break
                 val = _extract_value(getattr(model, attr, None))
-                if val is not None:
+                if val is None:
+                    break
+                if not _is_nan_value(val):
                     return val
         return self._initial_state.get((component_id, attr))
 

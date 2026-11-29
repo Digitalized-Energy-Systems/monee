@@ -15,6 +15,7 @@ wholesale when it is not.
 
 import math
 
+import numpy as np
 import pytest
 
 import monee.model as mm
@@ -146,6 +147,105 @@ def test_var_value_passes_through_finite_solution():
     assert GurobipySolver._var_value(_GoodVar()) == 3.5
 
 
+class _FakeGRB:
+    OPTIMAL, INFEASIBLE, INF_OR_UNBD = 2, 3, 4
+
+
+class _FakeOptimalModel:
+    """What gurobipy 13 returned on a cs_resilience load-shedding MIQCQP: status
+    OPTIMAL, one node, incumbent 894.98 against its own bound -7.20. *max_coeff*
+    is the largest objective coefficient."""
+
+    Status, NumObj, SolCount = _FakeGRB.OPTIMAL, 1, 3
+
+    def __init__(self, obj, bound, mip_gap=1e-3, mip_gap_abs=10.0, max_coeff=1.0):
+        self.ObjVal, self.ObjBound = obj, bound
+        self.Params = type("P", (), {"MIPGap": mip_gap, "MIPGapAbs": mip_gap_abs})
+        self._coeffs = [max_coeff, -0.5 * max_coeff]
+
+    def getVars(self):
+        return self._coeffs
+
+    def getAttr(self, _name, objs):
+        return objs
+
+    def getObjective(self):
+        return None
+
+
+def _classify_fake(gm):
+    from monee.solver.gurobipy import GurobipySolver
+
+    solver = GurobipySolver()
+    solver._GRB = _FakeGRB
+    return solver._classify(gm, phase_label="test")
+
+
+@pytest.mark.parametrize("mip_gap_abs", [10.0, 1e-10])
+def test_optimal_status_with_open_gap_is_reported_as_feasible(mip_gap_abs):
+    """Regression: an OPTIMAL status whose incumbent is outside MIPGap and
+    MIPGapAbs of the final bound was reported as ``optimal``."""
+    # GIVEN the cs_resilience instance (largest objective coefficient 6388.5)
+    # WHEN
+    success, report, status_str, tc_str = _classify_fake(
+        _FakeOptimalModel(
+            obj=894.9826601379245,
+            bound=-7.202768637527697,
+            mip_gap_abs=mip_gap_abs,
+            max_coeff=6388.530002882529,
+        )
+    )
+
+    # THEN the incumbent is kept as a witness, but not called optimal
+    assert success is True
+    assert report is None
+    assert (status_str, tc_str) == ("warning", "feasible")
+
+
+@pytest.mark.parametrize(
+    ("obj", "bound", "mip_gap_abs", "mip_gap", "max_coeff"),
+    [
+        (1502.771203, 1492.774933, 10.0, 1e-3, 1.0),  # within MIPGapAbs only
+        (2.0e5, 1.999e5 + 1, 10.0, 1e-3, 1.0),  # within MIPGap, not MIPGapAbs
+        (-7.202775950978321, -7.20279656101593, 10.0, 1e-3, 1.0),  # closed
+        # uncrushing the presolved incumbent widened a 0.1 % gap to 0.17 %
+        (18.541535651034792, 18.510072954121597, 1e-10, 1e-3, 1.0),
+        (0.7533848681031718, 0.7558977169568095, 1e-10, 1e-3, 1.0),  # crossed
+        # optima near zero (cs_waste_heat, electricity price floored at 0):
+        # gaps of a few thousandths of a EUR against EUR 1394 per kg/s of gas
+        (2.900028e-05, 2.900028e-05 - 3.48e-4, 1e-10, 1e-4, 1393.8996),
+        (0.002652, 0.000930, 1e-10, 1e-4, 1393.8996),
+        (0.001587, 0.000129, 1e-10, 1e-4, 1393.8996),
+    ],
+)
+def test_optimal_status_within_the_gap_tolerance_stays_optimal(
+    obj, bound, mip_gap_abs, mip_gap, max_coeff
+):
+    # GIVEN / WHEN
+    _, _, status_str, tc_str = _classify_fake(
+        _FakeOptimalModel(
+            obj, bound, mip_gap=mip_gap, mip_gap_abs=mip_gap_abs, max_coeff=max_coeff
+        )
+    )
+
+    # THEN
+    assert (status_str, tc_str) == ("ok", "optimal")
+
+
+def test_open_gap_near_zero_is_unproven_in_a_small_unit_objective():
+    # GIVEN the near-zero gap above, in an objective whose coefficients are
+    # at most 1e-3 (it is then a third of a unit of the dearest decision)
+    gm = _FakeOptimalModel(
+        2.900028e-05, 2.900028e-05 - 3.48e-4, mip_gap_abs=1e-10, max_coeff=1e-3
+    )
+
+    # WHEN
+    _, _, status_str, tc_str = _classify_fake(gm)
+
+    # THEN
+    assert (status_str, tc_str) == ("warning", "feasible")
+
+
 def test_sanitize_name_strips_gurobi_unsafe_chars():
     # GIVEN
     from monee.solver.gurobipy import GurobipySolver
@@ -187,8 +287,9 @@ def test_iis_report_summary_handles_empty():
     # WHEN
     summary = GurobiIISReport(constraints=[], bounds=[]).summary()
 
-    # THEN
+    # THEN the report exists only for a proven INFEASIBLE status
     assert "empty IIS" in summary
+    assert "unbounded" not in summary
 
 
 def test_iis_report_summary_marks_truncation():
@@ -364,6 +465,225 @@ def test_misocp_optimization_matches_pyomo_gurobi():
     )
 
 
+def _ring_with_backup_tie(on_off):
+    """Three-bus ring; the backup tie runs from the load bus b2 (a variable
+    voltage) back to the slack bus b0, and the b1-b2 line is out."""
+    import monee.express as mx
+
+    net = mx.create_multi_energy_network()
+    b = [mx.create_bus(net) for _ in range(3)]
+    mx.create_line(net, b[0], b[1], 300, 7e-5, 7e-5)
+    mx.create_line(net, b[1], b[2], 300, 7e-5, 7e-5)
+    net.branch(
+        mm.PowerLine(300, 7e-5, 7e-5, 1, backup=True, on_off=on_off),
+        from_node_id=b[2],
+        to_node_id=b[0],
+    )
+    mx.create_ext_power_grid(net, b[0])
+    mx.create_power_load(net, b[2], 0.2, 0.0)
+    net.deactivate_by_id(mm.PowerLine, (b[1], b[2], 0))
+    return net
+
+
+@requires_gurobi
+@pytest.mark.parametrize("on_off", [0, 1])
+def test_misocp_switchable_backup_tie_builds_and_closes(on_off):
+    """Regression: the pi-shunt gate tested ``type(on_off) is Var``, but
+    ``equations()`` sees the injected gurobipy Var, so the series flow became
+    ``p - on_off * g * W`` and its square a quartic NLExpr that gurobipy refuses
+    (``Nonlinear constraints must take the form y=f(x)``)."""
+    import monee
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    # GIVEN a backup tie whose from-bus voltage is a decision variable
+    net = _ring_with_backup_tie(on_off)
+
+    # WHEN
+    result = monee.run_energy_flow_optimization(
+        net,
+        create_min_load_shedding_problem(check_pressure=False, check_t=False),
+        solver="gurobi",
+        formulation="el_misocp",
+    )
+
+    # THEN the tie closes and serves the load
+    assert result.success
+    backup = result.get(mm.PowerLine).query("backup == True").iloc[0]
+    assert backup["on_off"] == 1
+    assert result.get(mm.PowerLoad)["regulation"].iloc[0] == pytest.approx(1.0)
+
+
+@requires_gurobi
+def test_per_call_solver_options_reach_the_gurobi_model():
+    """Regression: ``solver_options`` passed to a solve routed to gurobipy was
+    swallowed by ``**kwargs``; only ``GurobipySolver(params=...)`` worked."""
+    import monee
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    # GIVEN a solve that cannot finish within a zero time limit
+    def _solve(**kwargs):
+        return monee.run_energy_flow_optimization(
+            _ring_with_backup_tie(on_off=1),
+            create_min_load_shedding_problem(check_pressure=False, check_t=False),
+            solver="gurobi",
+            formulation="el_misocp",
+            **kwargs,
+        )
+
+    # WHEN / THEN the per-call option is applied ...
+    stopped = _solve(solver_options={"TimeLimit": 0.0})
+    assert stopped.backend_used == "gurobipy"
+    assert stopped.termination_condition == "maxTimeLimit"
+    # ... and a None value drops the key instead of passing it to Gurobi
+    assert _solve(solver_options={"TimeLimit": None}).success
+
+
+def _heat_feeder(n_loads=3):
+    """60 degC reference on the return, a 1.5 MW producer and a feeder of
+    1.5 km pipes with a 0.6 MW substation at every junction: heat is short."""
+    import monee.express as mx
+
+    net = mm.Network()
+    r = mx.create_water_junction(net)
+    mx.create_water_ext_grid(net, r, t_k=333.15, pin_temperature=True)
+    prev = mx.create_water_junction(net)
+    mx.create_heat_exchanger(net, r, prev, q_mw=-1.5)
+    for _ in range(n_loads):
+        s = mx.create_water_junction(net)
+        mx.create_water_pipe(
+            net, prev, s, diameter_m=0.1, length_m=1500, temperature_ext_k=283.15
+        )
+        mx.create_heat_exchanger(net, s, r, q_mw=0.6)
+        prev = s
+    return net
+
+
+@requires_gurobi
+def test_heat_shedding_bound_is_proven_at_the_root():
+    """Regression: the heat-neutral reference cap summed the bilinear m*T nodal
+    balances, whose relaxation creates heat, so Gurobi needed thousands of
+    nodes (cs_resilience: time limits on every heat-shedding case)."""
+    import monee
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    # GIVEN a feeder that can serve only part of its heat demand
+    net = _heat_feeder()
+
+    # WHEN load shedding runs with a heat-neutral reference and one B&B node
+    result = monee.run_energy_flow_optimization(
+        net,
+        create_min_load_shedding_problem(
+            check_vm=False,
+            check_pressure=False,
+            bounds_t=(0.9, 1.2),
+            bounds_ext_heat_mw=(0.0, 0.0),
+            bounds_t_k=(283.15, 363.15),
+        ),
+        solver="gurobi",
+        formulation="nonconvex_miqcqp",
+        solver_options={"NodeLimit": 1},
+    )
+
+    # THEN the root relaxation already proves the optimum, and the delivered
+    # heat is the production minus the pipe losses
+    assert result.termination_condition == "optimal"
+    duties = sum(
+        result.get(t)["q_mw_delivered"].sum()
+        for t in (mm.HeatExchangerGenerator, mm.HeatExchangerLoad)
+    )
+    loss = result.get(mm.WaterPipe)["heat_loss_mw"].sum()
+    assert duties + loss == pytest.approx(0.0, abs=1e-4)
+
+
+@requires_gurobi
+def test_segmented_heat_loss_holds_in_the_miqcqp():
+    import monee
+    from monee.model.formulation import make_heat_nonconvex_miqcqp_formulation
+    from monee.model.phys.nonlinear.hf import SPECIFIC_HEAT_CAP_WATER
+    from monee.model.phys.nonlinear.wf import pipe_insulation_ua
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    # GIVEN 1.5 km pipes split into cells of at most 200 m (8 cells)
+    net = _heat_feeder()
+    formulation = make_heat_nonconvex_miqcqp_formulation(segment_length_m=200)
+
+    # WHEN load shedding runs on the bilinear heat formulation
+    result = monee.run_energy_flow_optimization(
+        net,
+        create_min_load_shedding_problem(
+            check_vm=False,
+            check_pressure=False,
+            bounds_t=(0.9, 1.2),
+            bounds_ext_heat_mw=(0.0, 0.0),
+            bounds_t_k=(283.15, 363.15),
+        ),
+        solver="gurobi",
+        formulation=("nonconvex_miqcqp", formulation),
+    )
+
+    # THEN every pipe attenuates as eight cells in series
+    assert result.termination_condition == "optimal"
+    pipes = result.get(mm.WaterPipe)
+    ua = {
+        br.id: pipe_insulation_ua(br.model) / SPECIFIC_HEAT_CAP_WATER
+        for br in net.branches
+        if isinstance(br.model, mm.WaterPipe)
+    }
+    x = pipes["id"].map(ua).to_numpy() / pipes["mass_flow_mag_kgs"].to_numpy()
+    assert np.allclose(pipes["alpha"], (1 + x / 8) ** -8, atol=1e-6)
+
+
+@requires_gurobi
+def test_polar_nlp_load_shedding_raises_a_clear_error():
+    """Regression: gurobipy rejects ``loading_from_pu <= max`` (an NLExpr on the
+    left) with a bare GurobiError; the backend now names the way out."""
+    import monee
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    with pytest.raises(NotImplementedError, match="el_misocp"):
+        monee.run_energy_flow_optimization(
+            _ring_with_backup_tie(on_off=1),
+            create_min_load_shedding_problem(check_pressure=False, check_t=False),
+            solver="gurobi",
+        )
+
+
+@requires_gurobi
+def test_misocp_islanding_branch_gate_builds_on_gurobipy():
+    """Regression: the islanding voltage gate bounded ``vm_pu``, which under the
+    branch-flow formulation is the ``sqrt(vm_pu_squared)`` expression, so
+    gurobipy refused the nonlinear inequality. The gate now bounds W only."""
+    import monee
+    import monee.express as mx
+    from monee.problem.min_load_shedding import create_min_load_shedding_problem
+
+    # GIVEN a feeder cut from its ext grid, a 0.5 MW former for 0.6 MW of load
+    net = mx.create_multi_energy_network()
+    buses = [mx.create_bus(net, base_kv=20) for _ in range(4)]
+    for a, b in zip(buses, buses[1:]):
+        mx.create_line(net, a, b, length_m=500, r_ohm_per_m=1.6e-4, x_ohm_per_m=1e-4)
+    mx.create_ext_power_grid(net, buses[0])
+    for b in buses[1:]:
+        mx.create_power_load(net, b, p_mw=0.2, q_mvar=0.02)
+    mx.create_grid_forming_generator(net, buses[-1], p_mw_max=0.5, q_mvar_max=0.5)
+    net.deactivate_by_id(mm.PowerLine, (buses[0], buses[1], 0))
+    monee.enable_islanding(net, electricity=True)
+
+    # WHEN
+    result = monee.run_energy_flow_optimization(
+        net,
+        create_min_load_shedding_problem(check_pressure=False, check_t=False),
+        solver="gurobi",
+        formulation="el_misocp",
+        exclude_unconnected_nodes=True,
+    )
+
+    # THEN the island survives and sheds exactly the 0.1 MW it cannot carry
+    assert result.success
+    served = (result.get(mm.PowerLoad)["regulation"] * 0.2).sum()
+    assert served == pytest.approx(0.5, abs=1e-4)
+
+
 @requires_gurobi
 def test_chphg_islanded_heat_side_degrades_without_leaking_model_var(monkeypatch):
     """Regression: when a CHPHG's heat unit (its ``SubHG`` child) is deactivated
@@ -526,6 +846,31 @@ def test_lexicographic_disables_dual_reductions():
     assert seen["DualReductions"] == 0
 
 
+@requires_gurobi
+def test_two_phase_lex_keeps_an_unproven_user_tier_unproven():
+    """Regression: phase 2's status replaced phase 1's, so a time-limited or
+    unproven user tier came back ``optimal`` after a proven aux pass."""
+    from monee.solver.gurobipy import GurobipySolver, _require_gurobipy
+
+    # GIVEN a phase 1 that ends unproven and a phase 2 that ends optimal
+    solver = GurobipySolver()
+    gp, GRB, nlfunc = _require_gurobipy()
+    solver._gp, solver._GRB, solver._nlfunc = gp, GRB, nlfunc
+    m = gp.Model()
+    m.setParam("OutputFlag", 0)
+    x, y = m.addVar(lb=1, ub=2), m.addVar(lb=0, ub=1)
+    outcomes = iter(
+        [(True, None, "aborted", "maxTimeLimit"), (True, None, "ok", "optimal")]
+    )
+    solver._classify = lambda gm, phase_label: next(outcomes)
+
+    # WHEN
+    outcome = solver._solve_lexicographic_two_phase(m, [x], [y])
+
+    # THEN
+    assert outcome == (True, None, "aborted", "maxTimeLimit")
+
+
 # --------------------------------------------------------------------------- #
 # Simulation mode + warm-start round-trip
 # --------------------------------------------------------------------------- #
@@ -604,6 +949,87 @@ def test_infeasible_model_reports_iis():
     assert "impossible_c" in summary or "x_var" in summary
 
 
+def _infeasible_nonconvex_model(gp):
+    """Two variables, proven infeasible at once, whose IIS takes minutes."""
+    m = gp.Model()
+    m.setParam("OutputFlag", 0)
+    x = m.addVar(lb=0, ub=2, name="x_var")
+    z = m.addVar(lb=-10, ub=10, name="z_var")
+    m.addQConstr(x * x - z * z == 3.5, name="q1")
+    m.addQConstr(x * z == 1.9, name="q2")
+    m.addConstr(x + z >= 4.5, name="c")
+    m.optimize()
+    return m
+
+
+@requires_gurobi
+def test_iis_false_skips_the_iis_of_an_infeasible_model():
+    import time
+
+    from monee.solver.gurobipy import GurobipySolver, _require_gurobipy
+
+    # GIVEN
+    solver = GurobipySolver(iis=False)
+    gp, GRB, nlfunc = _require_gurobipy()
+    solver._gp, solver._GRB, solver._nlfunc = gp, GRB, nlfunc
+    m = _infeasible_nonconvex_model(gp)
+
+    # WHEN
+    start = time.perf_counter()
+    success, report, _status, tc_str = solver._classify(m, phase_label="test")
+
+    # THEN
+    assert time.perf_counter() - start < 1.0
+    assert success is False
+    assert tc_str == "infeasible"
+    assert "iis=False" in report.summary()
+
+
+@requires_gurobi
+def test_interrupted_iis_says_it_may_not_be_minimal():
+    from monee.solver.gurobipy import GurobipySolver, _require_gurobipy
+
+    # GIVEN an IIS computation capped by TimeLimit
+    gp, _GRB, _nlfunc = _require_gurobipy()
+    m = _infeasible_nonconvex_model(gp)
+    m.setParam("TimeLimit", 0.0)
+
+    # WHEN
+    summary = GurobipySolver()._compute_iis(m).summary()
+
+    # THEN
+    assert "may not be minimal" in summary
+    assert "unbounded" not in summary
+
+
+@requires_gurobi
+@pytest.mark.parametrize("integer", [False, True])
+def test_real_optimal_solve_is_classified_optimal(integer):
+    """The open-gap check reads ObjBound/Params off a real model: an LP (no
+    ObjBound) and a MIP stopped at a loose MIPGapAbs stay ``optimal``."""
+    from monee.solver.gurobipy import GurobipySolver, _require_gurobipy
+
+    # GIVEN a small knapsack
+    solver = GurobipySolver()
+    gp, GRB, nlfunc = _require_gurobipy()
+    solver._gp, solver._GRB, solver._nlfunc = gp, GRB, nlfunc
+    m = gp.Model()
+    m.setParam("OutputFlag", 0)
+    m.setParam("MIPGapAbs", 5.0)
+    w = [3.1, 4.7, 2.2, 5.9, 1.3, 6.4]
+    x = m.addVars(len(w), ub=1, vtype=GRB.INTEGER if integer else GRB.CONTINUOUS)
+    m.addConstr(gp.quicksum(wi * x[i] for i, wi in enumerate(w)) <= 10.0)
+    m.setObjective(-gp.quicksum((i + 2) * x[i] for i in range(len(w))) + 100.0)
+
+    # WHEN
+    m.optimize()
+    success, _, status_str, tc_str = solver._classify(m, phase_label="test")
+
+    # THEN
+    assert success is True
+    assert (status_str, tc_str) == ("ok", "optimal")
+
+
 @requires_gurobi
 def test_iis_reports_the_blocking_quadratic_row():
     """Quadratic rows live in their own Gurobi pool. Without reading it, an IIS
@@ -626,6 +1052,32 @@ def test_iis_reports_the_blocking_quadratic_row():
 
     # THEN both halves of the conflict are named, not just the linear one
     assert "unit_ball_qc" in report.constraints
+    assert "impossible_c" in report.constraints
+
+
+@requires_gurobi
+def test_iis_names_an_unnamed_quadratic_row_by_its_position():
+    """Regression: an unnamed QConstr fell back to ``qc.index``, which gurobipy's
+    QConstr does not have; the AttributeError aborted the IIS collection, so
+    the report lost the quadratic row and every bound."""
+    from monee.solver.gurobipy import GurobipySolver, _require_gurobipy
+
+    # GIVEN the unit-ball conflict with an unnamed quadratic row
+    solver = GurobipySolver()
+    gp, _GRB, _nlfunc = _require_gurobipy()
+    m = gp.Model()
+    m.setParam("OutputFlag", 0)
+    x = m.addVar(lb=-10, ub=10, name="x_var")
+    y = m.addVar(lb=-10, ub=10, name="y_var")
+    m.addQConstr(x * x + y * y <= 1.0)
+    m.addConstr(x >= 5, name="impossible_c")
+    m.optimize()
+
+    # WHEN
+    report = solver._compute_iis(m)
+
+    # THEN
+    assert "qc0" in report.constraints
     assert "impossible_c" in report.constraints
 
 
@@ -1005,3 +1457,34 @@ def test_run_timeseries_gurobipy_falls_back_when_build_unsupported(monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@requires_gurobi
+def test_solver_stats_report_the_gurobi_solve():
+    import monee
+    from monee.solver.gurobipy import GurobipySolver
+
+    result = monee.run_energy_flow_optimization(
+        _build_misocp_net(), _make_shedding_problem(), solver=GurobipySolver()
+    )
+
+    stats = result.solver_stats
+    assert result.success
+    assert set(stats) == {"obj", "bound", "gap", "runtime_s", "status", "nodes"}
+    assert stats["obj"] == pytest.approx(result.objective, rel=1e-6, abs=1e-6)
+    assert stats["bound"] <= stats["obj"] + 1e-6
+    assert stats["runtime_s"] >= 0
+
+
+@requires_gurobi
+def test_water_pipes_report_their_heat_loss_under_the_miqcqp_bundle():
+    import monee
+    from monee.solver.gurobipy import GurobipySolver
+
+    net, _, _, _ = create_water_loop(source_t_k=330)
+    net.apply_formulation(HEAT_NONCONVEX_MIQCQP_FORMULATION)
+
+    result = monee.run_energy_flow(net, solver=GurobipySolver())
+
+    assert result.success
+    assert result.get(mm.WaterPipe)["heat_loss_mw"].notna().all()

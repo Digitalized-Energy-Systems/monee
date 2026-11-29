@@ -45,6 +45,7 @@ from monee.model.multi import (
     PowerToGas,
     PowerToHeatControlNode,
     PowerToHeatHG,
+    SubHE,
 )
 from monee.model.node import Junction
 from monee.problem.core import (
@@ -52,13 +53,16 @@ from monee.problem.core import (
     Constraints,
     Objectives,
     OptimizationProblem,
+    _counterpart,
     nan_to_zero,
 )
 from monee.problem.utils import (
+    bound_water_slack_heat,
     cp_input_rated_mw,
     line_loading_limit,
     make_node_var_bounds_hook,
     make_vm_bounds_hook,
+    make_water_temperature_bounds_hook,
 )
 
 WEIGHT_DEMAND = 1e3
@@ -279,10 +283,18 @@ def _shed_headroom_validator(network, result):
     (an island fed by a grid-forming unit is a supply limit, not a solver
     artefact), or when every reachable slack sits at its import bound.
     Inactive, ignored and pruned loads are structural losses and never counted
-    here.
+    here. A proven optimum of a global back-end (termination ``optimal`` on
+    Gurobi or SCIP) has no better point to miss, so the shed there comes from
+    a binding limit and the check stays silent.
     """
-    from monee.solver.core import ResultWarning
+    from monee.solver.core import _INTEGRALITY_ENFORCING_SOLVERS, ResultWarning
 
+    if (
+        getattr(result, "termination_condition", None) == "optimal"
+        and (getattr(result, "solver_used", None) or "").lower()
+        in _INTEGRALITY_ENFORCING_SOLVERS
+    ):
+        return []
     islands = _island_of_node(network)
     shed: dict[tuple, float] = {}
     shed_loads: dict[tuple, list] = {}
@@ -444,20 +456,13 @@ def _make_auto_priority_floor_hook(  # NOSONAR
     max_line_loading: float | None,
     weight_for_load=None,
 ):
-    """Return a ``_controllable_appliables`` hook that retunes *weights*.
+    """Return a problem hook (``OptimizationProblem.add_hook``) that retunes
+    *weights*.
 
     Sets ``weights['demand'] = max(weights['demand'], alpha*A_max)`` and scales
     ``weights['generator']`` by the same factor so the user-set ratio is kept.
-
-    When ``weight_for_load`` is supplied, per-load weights returned by the
-    callback may be smaller than ``weights['demand']``.  To preserve the
-    auto-floor contract (every load's shed cost dominates aux), the hook
-    samples the minimum effective weight across all demand-class models
-    and, if it is below the floor, scales every weight up by
-    ``floor / min_w``.  Generator weights and the per-load callback's
-    returns are both lifted by the same scale via the ``weights["scale"]``
-    multiplier consulted in ``weight_fn`` - the user-set load-priority
-    *ratios* are preserved.
+    A number returned by ``weight_for_load`` is explicit and never rescaled; one
+    the lift leaves below the lifted default is warned about.
     """
     _log = logging.getLogger(__name__)
     base_weights = dict(weights)
@@ -469,48 +474,6 @@ def _make_auto_priority_floor_hook(  # NOSONAR
         a_max = _aux_objective_upper_bound(network, max_line_loading=max_line_loading)
         floor = alpha * a_max
 
-        if weight_for_load is not None:
-            # Sample the minimum effective per-load weight.  We consider
-            # every model that ``weight_fn`` would route through
-            # ``weight_for_load`` (consuming demand-class models only).
-            min_w: float | None = None
-            for model in network.all_models():
-                if _is_consuming_demand(model):
-                    try:
-                        w = weight_for_load(model)
-                    except Exception:
-                        w = None
-                    if w is None:
-                        # Model falls back to ``weights['demand']``.
-                        w = weights["demand"]
-                    if min_w is None or float(w) < min_w:
-                        min_w = float(w)
-            if min_w is not None and min_w < floor:
-                scale = floor / min_w if min_w > 0 else 1.0
-                # ``weights['scale']`` multiplies BOTH the callback return
-                # AND the default ``weights['demand']`` - see ``weight_fn``.
-                weights["scale"] = weights.get("scale", 1.0) * scale
-                weights["generator"] = weights["generator"] * scale
-                if debug:
-                    _log.warning(
-                        "Auto priority floor (per-load): A_max=%.3g, alpha=%.3g, "
-                        "min_w=%.3g -> scale x%.3g (generator weight scaled too)",
-                        a_max,
-                        alpha,
-                        min_w,
-                        scale,
-                    )
-            elif debug:
-                _log.warning(
-                    "Auto priority floor (per-load): A_max=%.3g, alpha*A_max=%.3g "
-                    "already covered by per-load min_w=%.3g - no change.",
-                    a_max,
-                    floor,
-                    min_w or 0.0,
-                )
-            return
-
-        # Legacy path: no per-load callback, scale the single demand weight.
         old_demand = weights["demand"]
         if floor > old_demand:
             scale = floor / old_demand if old_demand > 0 else 1.0
@@ -526,6 +489,8 @@ def _make_auto_priority_floor_hook(  # NOSONAR
                     weights["demand"],
                     scale,
                 )
+            if weight_for_load is not None:
+                _warn_inverted_priorities(network, weight_for_load, old_demand, floor)
         elif debug:
             _log.warning(
                 "Auto priority floor: A_max=%.3g, alpha*A_max=%.3g already "
@@ -536,6 +501,31 @@ def _make_auto_priority_floor_hook(  # NOSONAR
             )
 
     return _hook
+
+
+def _warn_inverted_priorities(network, weight_for_load, old_demand, floor):
+    """Warn about explicit load weights in ``[old_demand, floor)``: meant to rank
+    at or above the default loads, they now rank below the lifted default."""
+    inverted = []
+    for component in network.all_components():
+        if not component.active or not _is_consuming_demand(component.model):
+            continue
+        w = weight_for_load(component.model)
+        if w is not None and old_demand <= float(w) < floor:
+            inverted.append(
+                getattr(component, "name", None)
+                or f"{type(component.model).__name__}({component.id})"
+            )
+    if inverted:
+        shown = ", ".join(inverted[:8]) + (", ..." if len(inverted) > 8 else "")
+        warnings.warn(
+            f"auto_priority_floor lifted demand_weight from {old_demand:.4g} to "
+            f"{floor:.4g}, but weight_for_load gives {len(inverted)} load(s) an "
+            f"explicit weight in between, so they are now shed before the "
+            f"default loads: {shown}. Return weights of at least {floor:.4g}, or "
+            "pass auto_priority_floor=False.",
+            stacklevel=2,
+        )
 
 
 def _shedding_mw(model, gas_mw_factor=None, cp_rated_mw=None):  # NOSONAR
@@ -605,6 +595,52 @@ def _calc_objective(model_to_data):
     )
 
 
+def _warn_replaced_demand_regulation(network):
+    """Warn when the shedding variable replaces a demand's input regulation.
+
+    ``REGULATION_ATTR`` promotes every demand's ``regulation`` to a fresh
+    [0, 1] decision measured against the setpoint, so a part-load encoded in
+    ``regulation`` (e.g. a timeseries driving a heat exchanger) is silently
+    replaced by the full setpoint."""
+    replaced = [
+        component
+        for component in network.all_components()
+        if component.active
+        and not getattr(component, "ignored", False)
+        and (
+            (isinstance(component.model, _DEMAND_TYPES) and _demand_sink(component))
+            or hx_is_consuming(component.model)
+        )
+        and isinstance(getattr(component.model, "regulation", 1), int | float)
+        and not isinstance(component.model.regulation, bool)
+        and abs(component.model.regulation - 1) > 1e-9
+    ]
+    if not replaced:
+        return
+    first = replaced[0]
+    warnings.warn(
+        f"The load-shedding problem replaces the regulation of {len(replaced)} "
+        f"demand(s) (e.g. {type(first.model).__name__} {first.id!r} at "
+        f"{first.model.regulation:g}) by its [0, 1] shedding variable and "
+        "measures the shed against the full setpoint, so a part load encoded "
+        "in regulation is dropped. Write the demand into the setpoint instead "
+        "(p_mw, q_mw_set, mass_flow_kgs, q_mw_heat). See the "
+        "problems/load_shedding docs page.",
+        stacklevel=2,
+    )
+
+
+def _mark_coupler_duty_exact(network):
+    for component in network.all_components():
+        if isinstance(component.model, SubHE) and component.active:
+            component.model._he_duty_exact = True
+
+
+def _demand_sink(component) -> bool:
+    # Water sinks are hydraulic boundaries, not demands (see controllable_demands).
+    return type(component.model) is not Sink or type(component.grid) is GasGrid
+
+
 def create_min_load_shedding_problem(
     *,  # NOSONAR
     demand_weight=WEIGHT_DEMAND,
@@ -617,6 +653,10 @@ def create_min_load_shedding_problem(
     bounds_ext_el=None,
     bounds_ext_gas=None,
     bounds_ext_heat=None,
+    bounds_ext_heat_mw=None,
+    bounds_t_k=None,
+    pressure_grids=None,
+    exact_coupler_duty=False,
     regulation_ramp_limit=None,
     include_storages=False,
     include_ext_grids=True,
@@ -648,10 +688,32 @@ def create_min_load_shedding_problem(
     default would silently shed load on any network importing more than the
     default allows.
 
+    ``bounds_ext_heat_mw`` = (lo, hi) bounds the heat each water
+    ``ExtHydrGrid`` supplies to its island in MW, in the load convention
+    (supply negative; ``None`` leaves a side open), exactly like
+    ``bounds_ext_heat_mw`` of the economic dispatch. Use it to cap a
+    temperature-pinned reference: on a closed loop (reference on the return)
+    that slack re-heats the water through its dropped heat balance at almost
+    zero exchanged mass flow, so ``bounds_ext_heat`` (kg/s) does not limit
+    its heat. ``(0, 0)`` makes the reference heat-neutral. Default ``None``.
+
+    ``bounds_t_k`` = (lo, hi) in K narrows every water temperature Var
+    (coupler internals included, multi-grid control nodes excluded) exactly
+    like ``bounds_t_k`` of the economic dispatch; the junctions' ``t_pu`` keeps
+    the ``bounds_t`` band when ``check_t`` is on. ``None`` (default) adds
+    nothing. ``pressure_grids`` restricts the ``bounds_pressure`` bound to
+    junctions on grids of these types, e.g. ``(GasGrid,)`` to leave water
+    pressures free; ``None`` (default) bounds every junction.
+    ``exact_coupler_duty=True`` makes the coupling points'
+    internal heat exchangers (``SubHE``) deliver exactly their rated duty times
+    regulation, as the economic dispatch does with heat enabled, instead of at
+    most that duty.
+
     ``lex_objectives`` (Pyomo only) solves in two phases: shed first, then
     formulation-tightening aux terms with the phase-1 optimum pinned.
     ``auto_priority_floor`` (default True) scales ``demand_weight`` to
-    ``alpha * A_max`` so the shed term dominates aux terms regardless of network size.
+    ``alpha * A_max`` so the shed term dominates aux terms regardless of network size;
+    a weight returned by ``weight_for_load`` is used as given, never rescaled.
 
     ``include_coupling_points`` (default False) extends the demand-side of the
     objective to coupling-point components (CHP / CHPHG / G2H / P2H control
@@ -659,15 +721,18 @@ def create_min_load_shedding_problem(
     penalised at ``demand_weight * cp_input_rated_mw * (1 - regulation)`` -
     i.e. treated like a load on its input carrier (gas or power).
     """
-    problem = OptimizationProblem(debug=debug, lex_objectives=lex_objectives)
+    # The unmet duty of a heat exchanger is the heat shed (_shedding_mw).
+    problem = OptimizationProblem(
+        debug=debug, lex_objectives=lex_objectives, heat_duty="at_most"
+    )
 
     _weights = {
         "demand": float(demand_weight),
         "generator": float(generator_weight),
-        "scale": 1.0,
     }
 
     problem.controllable_demands(REGULATION_ATTR, optional=True)
+    problem.add_hook(_warn_replaced_demand_regulation)
     problem.controllable_generators(REGULATION_ATTR, optional=True)
     problem.controllable_cps(REGULATION_ATTR, optional=True)
     problem.controllable_backup_lines(optional=True)
@@ -676,16 +741,34 @@ def create_min_load_shedding_problem(
     if include_storages:
         problem.controllable_storages()
 
-    problem._controllable_appliables.append(_attach_shed_headroom_validator)
+    problem.add_hook(_attach_shed_headroom_validator)
+
+    # The solve runs on a copy: weight_for_load gets the caller's model instead.
+    def _resolve_explicit_weights(network):
+        for component in network.all_components():
+            if _is_consuming_demand(component.model):
+                try:
+                    model = _counterpart(problem._applying_source, component).model
+                except (KeyError, ValueError):
+                    model = component.model
+                component.model._explicit_weight = weight_for_load(model)
+
+    def explicit_weight(model):
+        if hasattr(model, "_explicit_weight"):
+            return model._explicit_weight
+        return weight_for_load(model)
+
+    if weight_for_load is not None:
+        problem.add_hook(_resolve_explicit_weights)
 
     if auto_priority_floor:
-        problem._controllable_appliables.append(
+        problem.add_hook(
             _make_auto_priority_floor_hook(
                 _weights,
                 alpha=priority_safety_factor,
                 debug=debug,
                 max_line_loading=max_line_loading if check_lp else None,
-                weight_for_load=weight_for_load,
+                weight_for_load=None if weight_for_load is None else explicit_weight,
             )
         )
 
@@ -693,14 +776,18 @@ def create_min_load_shedding_problem(
         # Bound the actual decision var (vm_pu under the AC NLP, vm_pu_squared
         # under MISOCP); a static bound on vm_pu alone is a no-op when it is
         # only a reporting Intermediate.
-        problem._controllable_appliables.append(make_vm_bounds_hook(bounds_vm))
+        problem.add_hook(make_vm_bounds_hook(bounds_vm))
     if check_pressure:
         # Bound the actual decision var (pressure_pu under NLP, pressure_squared_pu
         # under the linearised gas formulation); a static bound on pressure_pu is
         # a no-op when it is only a reporting Intermediate.
-        problem._controllable_appliables.append(
+        problem.add_hook(
             make_node_var_bounds_hook(
-                Junction, "pressure_pu", "pressure_squared_pu", bounds_pressure
+                Junction,
+                "pressure_pu",
+                "pressure_squared_pu",
+                bounds_pressure,
+                grid_types=pressure_grids,
             )
         )
     if check_t:
@@ -711,31 +798,27 @@ def create_min_load_shedding_problem(
             optional=True,
             looked_for="Junction nodes on a WaterGrid",
         )
+    if bounds_t_k is not None:
+        problem.add_hook(make_water_temperature_bounds_hook(bounds_t_k))
+    if exact_coupler_duty:
+        problem.add_hook(_mark_coupler_duty_exact)
 
     # Lookups go through _weights so the auto-priority-floor can retune.
-    # When ``weight_for_load`` is set and applicable, the per-load
-    # weight it returns takes precedence - multiplied by the auto-
-    # floor scale so per-load weights and the legacy demand weight
-    # share the same aux-dominance lift.
     def weight_fn(model):
-        scale = _weights.get("scale", 1.0)
         if weight_for_load is not None and _is_consuming_demand(model):
-            try:
-                w = weight_for_load(model)
-            except Exception:
-                w = None
+            w = explicit_weight(model)
             if w is not None:
-                return float(w) * scale
+                return float(w)
         if isinstance(model, _DEMAND_TYPES):
-            return _weights["demand"] * scale
+            return _weights["demand"]
         # CPs are penalised at the demand weight when include_coupling_points
         # is on - the input draw is treated as a load on its input carrier.
         if isinstance(model, _COUPLING_POINT_TYPES):
-            return _weights["demand"] * scale
+            return _weights["demand"]
         # Bare HeatExchanger / PassiveHeatExchanger: route by sign of q_mw_set.
         if isinstance(model, (HeatExchanger, PassiveHeatExchanger)):
             key = "generator" if hx_is_generating(model) else "demand"
-            return _weights[key] * scale
+            return _weights[key]
         if isinstance(model, _GENERATOR_TYPES):
             return _weights["generator"]
         return 1
@@ -869,9 +952,7 @@ def create_min_load_shedding_problem(
             constraints.select_types(ExtPowerGrid).equation(
                 lambda m: m.p_mw >= bounds_ext_el[0]
             ).equation(lambda m: m.p_mw <= bounds_ext_el[1])
-            problem._controllable_appliables.append(
-                _make_ext_bounds_hook(ExtPowerGrid, "p_mw", bounds_ext_el)
-            )
+            problem.add_hook(_make_ext_bounds_hook(ExtPowerGrid, "p_mw", bounds_ext_el))
 
         if bounds_ext_gas is not None:
             constraints.select(
@@ -880,7 +961,7 @@ def create_min_load_shedding_problem(
             ).equation(lambda m: m.mass_flow_kgs >= bounds_ext_gas[0]).equation(
                 lambda m: m.mass_flow_kgs <= bounds_ext_gas[1]
             )
-            problem._controllable_appliables.append(
+            problem.add_hook(
                 _make_ext_bounds_hook(
                     ExtHydrGrid, "mass_flow_kgs", bounds_ext_gas, grid_type=GasGrid
                 )
@@ -893,11 +974,14 @@ def create_min_load_shedding_problem(
             ).equation(lambda m: m.mass_flow_kgs >= bounds_ext_heat[0]).equation(
                 lambda m: m.mass_flow_kgs <= bounds_ext_heat[1]
             )
-            problem._controllable_appliables.append(
+            problem.add_hook(
                 _make_ext_bounds_hook(
                     ExtHydrGrid, "mass_flow_kgs", bounds_ext_heat, grid_type=WaterGrid
                 )
             )
+
+        if bounds_ext_heat_mw is not None:
+            bound_water_slack_heat(constraints, bounds_ext_heat_mw, exact=True)
 
     if regulation_ramp_limit is not None:
         constraints.regulation_ramp(regulation_ramp_limit)

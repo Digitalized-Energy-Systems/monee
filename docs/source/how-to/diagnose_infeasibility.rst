@@ -49,9 +49,12 @@ mistakes cause the vast majority of infeasible solves:
 .. note::
 
    **Disconnected nodes.** Buses or junctions that are topologically
-   disconnected (e.g. because a line or pipe is deactivated) have no path to
+   disconnected (e.g. because a line, pipe or node is deactivated) have no path to
    any slack and make the whole system unsolvable. Plain energy-flow solves
-   exclude such components automatically. For optimisation solves, attach an
+   exclude such components automatically and list each dropped island as a
+   frozenset of node ids in ``result.dropped_islands``; a coupler with a port
+   in a dropped island is switched off, and the ``pruned`` warning names it
+   with the dropped loads. For optimisation solves, attach an
    islanding config (see :doc:`islanding`), the preferred mechanism, or pass
    the legacy ``exclude_unconnected_nodes=True`` flag to the solve call. See
    :doc:`../problems/load_shedding` for how excluded components are reported.
@@ -144,7 +147,8 @@ Pruned components at solve time
 -------------------------------
 
 When a solve excludes components you created (an island without a slack, a
-dead end stub, a heat only dead end junction), it emits one warning naming
+dead end stub, a heat only dead end junction, the children and branches of a
+switched off node), it emits one warning naming
 the removed components and the rule that removed them, and attaches the same
 text as a ``pruned`` entry on ``result.warnings``. ``net.check()`` reports
 the same situations before solving, so a clean pre-flight means no surprise
@@ -197,14 +201,19 @@ finding is local, a ``component`` and a ``value`` with its magnitude:
        identity spans carriers and is skipped).
    * - ``served_delta``
      - A demand was served below its setpoint: a load or sink whose
-       regulation ended below 1, or, in optimisation mode, a fixed duty heat
-       exchanger whose delivered power fell short of its setpoint. In a
-       simulation the exchanger duty is an equation, so a heat exchanger
-       entry there means the solve stopped short.
+       regulation ended below 1, or, under ``heat_duty="at_most"`` (the
+       load-shedding problem), a fixed duty heat exchanger whose delivered
+       power fell short of its setpoint. Elsewhere the exchanger duty is an
+       equation, so a heat exchanger entry there means the solve stopped
+       short.
    * - ``relaxation``
      - A relaxed formulation ran and its relaxation is not tight (epigraph
        gap beyond the formulation's tolerance). The reported physics is then
-       not exact; solve with SCIP or Gurobi, or use a smooth formulation.
+       not exact; solve with SCIP or Gurobi, or use a smooth formulation. On
+       SCIP or Gurobi it names a gas island the post-solve restoration cannot
+       make exact (several pressure references, a compressor, linepack, or an
+       exact state outside the pressure bounds): re-solve with
+       ``formulation="gas_nonconvex_miqcqp"``.
    * - ``integrality``
      - Components carry a formulation with integer variables that the
        back-end relaxes (for example a direction binary on CasADi/IPOPT).
@@ -213,7 +222,7 @@ finding is local, a ``component`` and a ``value`` with its magnitude:
      - Components the solve excluded through pruning or ignore logic. The
        entry names each removed component and the rule that removed it (no
        slack or grid forming child in its island, dead end stub, heat only
-       dead end junction); the same text is emitted as a warning at solve
+       dead end junction, switched off node); the same text is emitted as a warning at solve
        time. They show up as NaN or ignored in the result frames, and
        ``net.check()`` reports the same situations before solving.
    * - ``bound_active``
@@ -222,7 +231,20 @@ finding is local, a ``component`` and a ``value`` with its magnitude:
        The bound is shaping the answer; check that it is intentional. A
        variable sitting at its own setpoint bound (an islanding gated
        injection, or a load at the served end of a zero to setpoint gate) is
-       the normal fully served state and is not reported.
+       the normal fully served state and is not reported, nor is the free
+       temperature of an idle coupling unit's control node. Bounds a problem
+       sets are reported too (a bus at the voltage band, a generator
+       curtailed to zero, an exchange cap of zero); limits written as
+       constraints, such as ``line_loading_limit``, are not.
+   * - ``temperature``
+     - A water junction solved outside 0 to 200 degC. The nodal heat model
+       has no physical temperature limit (only the loose ``t_pu`` box), so
+       such a value is a modelling symptom, not physics: typically a heat
+       injection without mass flow (a ``HeatGenerator`` at a low-flow
+       junction; inject heat with mass through a coupler instead), or a part
+       of the loop whose solved flows decouple it from every temperature
+       reference (a fixed-flow coupler that exactly balances its consumers),
+       which then settles where its pipe losses vanish.
    * - ``dof``
      - A simulation solve was requested but the model is not square, so the
        solved values are one feasible point rather than a unique setpoint.
@@ -460,7 +482,14 @@ Only infeasible terminations trigger a report. Other non-OK outcomes, most
 commonly a time limit reached with a feasible incumbent, count as success with
 a warning ("using witness solution"): the result carries the best solution
 found so far, ``result.success`` is ``True``, and no report is attached. Check
-the log for the warning if your objective value looks suboptimal.
+the log for the warning if your objective value looks suboptimal. A time limit
+that found no incumbent fails (``result.success`` is ``False``) with
+``termination_condition="maxTimeLimit"`` and no report: it is not evidence of
+infeasibility, so raise the limit before diagnosing the model. Either way
+``result.solver_stats`` carries the incumbent's ``obj``, the dual ``bound``
+and the ``gap``, NaN where the solver has none. ``run_multi_period`` follows
+the same rule: a limit stop with an incumbent returns it, one without raises
+a ``RuntimeError`` that names the termination.
 
 ----
 

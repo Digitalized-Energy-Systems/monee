@@ -35,6 +35,7 @@ from monee.problem.core import (
 )
 from monee.problem.utils import (
     _live,
+    bound_water_slack_heat,
     gas_mw_per_kgs,
     line_loading_limit,
     make_vm_bounds_hook,
@@ -48,6 +49,18 @@ _SUPPLY_ONLY = (None, 0.0)
 _CARRIERS = frozenset({"power", "gas", "heat"})
 _ENABLE_GAS = "pass gas_cost_default to dispatch it"
 _ENABLE_HEAT = "pass heat_cost_default to dispatch it"
+# A generator dispatches between 0 and its available output; an output of 0
+# (PV at night) locks it there by design, not by a forgotten bound.
+_AVAILABLE_P_MW = [
+    (
+        "p_mw",
+        AttributeParameter(
+            min=lambda _attr, val: min(val, 0),
+            max=lambda _attr, val: max(val, 0),
+            val=lambda _attr, val: val,
+        ),
+    )
+]
 
 _CP_CARRIERS = (
     (
@@ -119,6 +132,15 @@ def _hx_generates(model):
 
 def _is_hx_generator(model):
     return getattr(model, "_ed_heat_generator", False)
+
+
+def _switched_off(model):
+    """A coupler at a plain regulation of 0 has no range to dispatch. It stays
+    that plain 0: promoted to a Var fixed to [0, 0] it would hide from its
+    model that the unit is off, whose idle heat side then turns singular on
+    IPOPT (``Error_In_Step_Computation``)."""
+    regulation = getattr(model, "regulation", 1)
+    return is_plain_number(regulation) and regulation == 0
 
 
 def _cp_carriers(model):
@@ -273,7 +295,8 @@ def create_economic_dispatch_problem(
     ``regulation`` becomes a decision in [0, its current regulation] once all
     of its non-electric carriers are dispatched (CHP and gas-to-heat need gas
     and heat, power-to-heat needs heat, gas-to-power and power-to-gas need
-    gas). Couplers carry no price: fuel is paid where it enters the network.
+    gas); a coupler at regulation 0 stays switched off. Couplers carry no
+    price: fuel is paid where it enters the network.
 
     ``include_storages=True`` makes ElectricStorage (and GasStorage when gas
     is dispatched) controllable in run_multi_period / run_mpc; other solves
@@ -323,9 +346,9 @@ def create_economic_dispatch_problem(
     if dispatch_coupling_points and (gas_on or heat_on):
         _add_coupling_points(problem, frozenset(enabled), ext_grid_cost_default)
     if include_storages:
-        problem._controllable_appliables.append(_storage_hook(gas_on))
+        problem.add_hook(_storage_hook(gas_on))
     _add_ramps(constraints, ramps, optional=gas_on or heat_on)
-    problem._controllable_appliables.append(_ignored_costs_hook(gas_on, heat_on))
+    problem.add_hook(_ignored_costs_hook(gas_on, heat_on))
 
     problem.objectives = objectives
     problem.constraints = constraints
@@ -343,7 +366,7 @@ def _add_power(
     bounds_vm,
     max_loading,
 ):
-    problem.controllable_generators(["p_mw"], optional=optional)
+    problem.controllable_generators(_AVAILABLE_P_MW, optional=optional)
     include_ext_grid = ext_grid_cost_default is not None
     if include_ext_grid:
         problem.controllable_ext()
@@ -357,7 +380,7 @@ def _add_power(
         # Bound the actual decision var (vm_pu under the AC NLP, vm_pu_squared
         # under MISOCP); a static bound on vm_pu alone is a no-op when it is
         # only a reporting Intermediate.
-        problem._controllable_appliables.append(make_vm_bounds_hook(bounds_vm))
+        problem.add_hook(make_vm_bounds_hook(bounds_vm))
 
     objectives.select(
         lambda m: isinstance(m, PowerGenerator),
@@ -403,7 +426,7 @@ def _add_gas(problem, objectives, gas_cost_default):
             if _is_gas_supply(child.model, child):
                 child.model._ed_mw_per_kgs = gas_mw_per_kgs(child.grid)
 
-    problem._controllable_appliables.append(_stamp_gas_factors)
+    problem.add_hook(_stamp_gas_factors)
     objectives.select(
         _is_gas_supply,
         optional=True,
@@ -424,7 +447,7 @@ def _add_heat(
     _add_heat_controls(problem, bounds_t_k)
     _add_heat_objectives(objectives, heat_cost_default)
     if bounds_ext_heat_mw is not None:
-        _bound_heat_exchange(constraints, bounds_ext_heat_mw)
+        bound_water_slack_heat(constraints, bounds_ext_heat_mw)
 
 
 def _add_heat_controls(problem, bounds_t_k):
@@ -453,11 +476,9 @@ def _add_heat_controls(problem, bounds_t_k):
             if _hx_generates(model):
                 model._ed_heat_generator = True
 
-    problem._controllable_appliables.append(_mark_heat_exchangers)
+    problem.add_hook(_mark_heat_exchangers)
     if bounds_t_k is not None:
-        problem._controllable_appliables.append(
-            make_water_temperature_bounds_hook(bounds_t_k)
-        )
+        problem.add_hook(make_water_temperature_bounds_hook(bounds_t_k))
 
 
 def _add_heat_objectives(objectives, heat_cost_default):
@@ -484,21 +505,15 @@ def _add_heat_objectives(objectives, heat_cost_default):
     )
 
 
-def _bound_heat_exchange(constraints, bounds_ext_heat_mw):
-    lo, hi = bounds_ext_heat_mw
-    exchange = constraints.with_models(
-        lambda network: [q_mw for _, q_mw in water_slack_heat_terms(network)]
-    )
-    if lo is not None:
-        exchange.equation(lambda q_mw: -q_mw >= lo)
-    if hi is not None:
-        exchange.equation(lambda q_mw: -q_mw <= hi)
-
-
 def _add_coupling_points(problem, enabled, ext_grid_cost_default):
     def _dispatched(model, component):
         carriers = _cp_carriers(model)
-        return carriers is not None and carriers <= enabled and _live(component)
+        return (
+            carriers is not None
+            and carriers <= enabled
+            and _live(component)
+            and not _switched_off(model)
+        )
 
     problem.controllable(
         _CP_REGULATION,
@@ -507,7 +522,7 @@ def _add_coupling_points(problem, enabled, ext_grid_cost_default):
         looked_for="coupling points whose carriers are dispatched",
     )
     if ext_grid_cost_default is None:
-        problem._controllable_appliables.append(_free_power_hook(_dispatched))
+        problem.add_hook(_free_power_hook(_dispatched))
 
 
 def _free_power_hook(dispatched):

@@ -22,9 +22,9 @@ steady-state solve cannot capture:
       itself act as a short-term storage buffer, absorbing demand peaks
       without requiring immediate upstream response.
 
-Both extensions work identically in :doc:`timeseries` simulation and
-:doc:`multi_period` optimization: the same ``net.add_extension()`` call
-activates them for any solve mode.
+LumpedThermalCapacitance and GasLinepack work identically in
+:doc:`timeseries` simulation and :doc:`multi_period` optimization: the same
+``net.add_extension()`` call activates them for any solve mode.
 
 Under the hood both are plain :class:`~monee.model.extension.core.NetworkAspect`
 subclasses and rely only on the standard temporal hooks (explained in full in
@@ -175,7 +175,8 @@ value.  All three constructor arguments control this anchor:
        ``default_t_init``.
    * - ``first_step_steady_state``
      - If ``True``, the first step emits ``net_heat == 0`` (a steady-state
-       heat balance) instead of anchoring.  MIP backends only.
+       heat balance) instead of anchoring, so step 0 reproduces the steady
+       energy flow. Works on the NLP (CasADi/IPOPT) and MIP backends.
 
 The anchor for each junction is resolved with this precedence:
 
@@ -199,9 +200,12 @@ The anchor for each junction is resolved with this precedence:
 
 .. note::
 
-   The default anchored mode is required for the NLP solvers
-   (GEKKO/IPOPT).  ``first_step_steady_state=True`` is supported on MIP
-   backends only; use it exclusively with a MIP-capable Pyomo solver.
+   Anchored mode is the default. ``first_step_steady_state=True`` is the
+   simplest way to avoid the warm-up transient on any backend. The CasADi
+   graph-reuse fast path of :func:`~monee.run_timeseries` solves the first
+   step with the per-step loop and carries its state into the build-once
+   graph, so it applies in both modes; the gurobipy model reuse needs
+   anchored mode.
 
 Choosing the horizon
 --------------------
@@ -229,6 +233,18 @@ warm-up or the still-decaying transient instead of the response.  Estimate
 choosing ``steps`` and ``dt_h``, and lengthen the horizon (or start from a
 ``default_t_init`` at the operating point) until the metric stops changing.
 
+Numerical diffusion
+-------------------
+
+A junction with thermal mass is a well-mixed tank, so a front that crosses
+:math:`n` junctions with time constants :math:`\tau_i` (stepped with
+:math:`\Delta t`) arrives after :math:`\sum \tau_i`, but spread over
+:math:`\sigma = \sqrt{\sum \tau_i^2 + \Delta t \sum \tau_i}`. That is right
+for the stored energy and the mean delay, and wrong for the shape: a cold plug
+of a few minutes that travels hours through a district heating network arrives
+as a shallow wave of hours, whatever the step size, and splitting the pipes
+only shrinks the first term.
+
 ----
 
 GasLinepack
@@ -244,8 +260,10 @@ A pipeline of volume *V* and gas density *ρ* stores mass:
    \text{linepack\_kg} \;=\; V \cdot \rho
    \;=\; \frac{\pi}{4} d^2 L \;\cdot\; \rho(p_\text{avg}, T)
 
-The density *ρ* is derived from the average of the two endpoint pressures via
-the ideal-gas equation of state.  ``GasLinepack`` constrains ``linepack_kg``
+The density is the real-gas :math:`\rho = p M / (Z R T)` at the pipe's mean
+pressure. Under the NLP formulation that is the exact mean of a steady
+isothermal pipe, :math:`\tfrac{2}{3}(p_i^2 + p_i p_j + p_j^2)/(p_i + p_j)`; the
+MILP and convex formulations use their linearised mean.  ``GasLinepack`` constrains ``linepack_kg``
 to equal this product at every step, so stored mass automatically follows
 pipeline pressure as demand varies over a timeseries or multi-period run.
 
@@ -389,11 +407,12 @@ Auto-computed capacity
 ----------------------
 
 ``GasLinepack`` derives per-pipe capacities from the grid's thermodynamic
-parameters using the ideal-gas equation of state:
+parameters using the same real-gas equation of state, with the grid's
+compressibility :math:`Z`:
 
 .. math::
 
-   \rho(p, T) \;=\; \frac{p \cdot M}{R \cdot T}
+   \rho(p, T) \;=\; \frac{p \cdot M}{Z \cdot R \cdot T}
 
 .. list-table::
    :header-rows: 1

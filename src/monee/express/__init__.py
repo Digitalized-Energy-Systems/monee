@@ -1,3 +1,5 @@
+import copy
+
 import monee.model as mm
 from monee.model.extension.islanding import GridFormingGenerator, GridFormingSource
 
@@ -123,10 +125,14 @@ def create_line(
     on_off=1,
     max_i_ka=None,
     max_s_mva=None,
+    backup=False,
+    c_nf_per_m=0,
 ):
     """Add a :class:`PowerLine` between two buses; missing buses are auto-created.
     ``max_i_ka`` / ``max_s_mva`` set the thermal rating (model defaults apply
-    when omitted)."""
+    when omitted). ``backup=True`` marks a switchable line (e.g. a normally-open
+    tie with ``on_off=0``) that load shedding may close. ``c_nf_per_m`` is the
+    line capacitance in nF/m (charging susceptance)."""
     rating_kwargs = {}
     if max_i_ka is not None:
         rating_kwargs["max_i_ka"] = max_i_ka
@@ -138,7 +144,9 @@ def create_line(
             r_ohm_per_m,
             x_ohm_per_m,
             parallel,
+            backup=backup,
             on_off=on_off,
+            c_nf_per_m=c_nf_per_m,
             **rating_kwargs,
         ),
         from_node_id=from_node_id,
@@ -237,6 +245,47 @@ def create_water_pipe(
         auto_node_creator=lambda: mm.Junction(),
         auto_grid_key=mm.WATER_KEY,
     )
+
+
+def split_pipe(network: mm.Network, branch_id, n):
+    """Replace the pipe *branch_id* by *n* equal segments in series, joined by
+    ``n - 1`` new junctions on its grid. Each segment is a copy of the pipe's
+    model with ``length_m / n`` (diameter, roughness, insulation unchanged),
+    named ``<pipe name>.<i>``. Returns the ``n + 1`` node ids along the chain,
+    from the pipe's from-node to its to-node; ``n = 1`` leaves the pipe as is.
+    Works for water and gas pipes."""
+    if n < 1:
+        raise ValueError(f"split_pipe needs n >= 1 segments, got {n!r}.")
+    branch = network.branch_by_id(branch_id)
+    if n == 1:
+        return [branch.from_node_id, branch.to_node_id]
+
+    def name(i):
+        return None if branch.name is None else f"{branch.name}.{i}"
+
+    chain = [branch.from_node_id]
+    chain += [
+        network.node(mm.Junction(), grid=branch.grid, name=name(i)) for i in range(1, n)
+    ]
+    chain.append(branch.to_node_id)
+    network.remove_branch(branch_id)
+    for i in range(n):
+        model = copy.deepcopy(branch.model)
+        model.length_m = branch.model.length_m / n
+        segment = network.branch_by_id(
+            network.branch(
+                model,
+                chain[i],
+                chain[i + 1],
+                formulation=branch.formulation,
+                constraints=list(branch.constraints),
+                grid=branch.grid,
+                name=name(i),
+            )
+        )
+        segment.formulation_pinned = branch.formulation_pinned
+        segment.active = branch.active
+    return chain
 
 
 def create_el_child(
@@ -612,7 +661,16 @@ def create_heat_load(
 
     Part load in one line: drive the stored ``q_mw_heat`` attribute; a nodal
     heat load has no mass flow of its own, so the exchangers' constant-flow
-    vs variable-flow distinction does not apply."""
+    vs variable-flow distinction does not apply.
+
+    The heat comes out of the junction's mixed stream (the nodal heat
+    balance), so every stream leaving the junction, the downstream supply
+    pipe included, leaves at the cooled temperature; a Sink on the same
+    junction drains water at that temperature and does not carry the heat
+    away separately. Along a supply line the temperature therefore drops at
+    every node-based consumer. A consumer that should cool only its own flow
+    is a branch from supply to return
+    (:func:`create_heat_exchanger` / :func:`create_passive_heat_exchanger`)."""
     return create_water_child(
         network,
         mm.HeatLoad(q_mw=q_mw, **kwargs),
@@ -1142,15 +1200,24 @@ def create_trafo(
     constraints=None,
     grid=None,
     name=None,
+    max_i_ka=None,
+    tap=1.0,
 ):
-    """Add a two-winding :class:`Trafo`. from-node = LV side, to-node = HV side."""
+    """Add a two-winding :class:`Trafo`. from-node = LV side, to-node = HV side.
+    ``max_i_ka`` sets the current rating behind the loading (model default when
+    omitted). ``tap`` is the off-nominal turns ratio at the from-node; see
+    :class:`~monee.model.branch.Trafo`."""
+    model = mm.Trafo(
+        vk_percent=vk_percent,
+        vkr_percent=vkr_percent,
+        sn_trafo_mva=sn_trafo_mva,
+        shift=shift,
+        tap=tap,
+    )
+    if max_i_ka is not None:
+        model.max_i_ka = max_i_ka
     return network.branch(
-        mm.Trafo(
-            vk_percent=vk_percent,
-            vkr_percent=vkr_percent,
-            sn_trafo_mva=sn_trafo_mva,
-            shift=shift,
-        ),
+        model,
         from_node_id=from_node_id,
         to_node_id=to_node_id,
         constraints=constraints,
@@ -1242,12 +1309,15 @@ def create_water_ext_grid(
     auto-creating a water junction if needed.
 
     On a heat network this slack behaves as an unlimited backup heat plant:
-    it delivers any mass flow at its pinned feed temperature, so lost heat
-    sources elsewhere are compensated silently instead of shedding heat load.
-    Cap it with ``max_import_kgs`` / ``max_export_kgs``, with
-    ``bounds_ext_heat`` on the load-shedding problem, or with
-    ``bounds_ext_heat_mw`` on the economic dispatch problem, when that is not
-    the intended physics (see the concepts/multi_energy page).
+    with its temperature pinned it supplies whatever heat the island balance
+    needs, so lost heat sources elsewhere are compensated silently instead of
+    shedding heat load. Cap it with ``bounds_ext_heat_mw`` on the
+    load-shedding or economic dispatch problem, or pass
+    ``pin_temperature=False``, when that is not the intended physics. On a
+    closed loop (reference on the return) the heat is not carried by the
+    exchanged mass flow, so ``max_import_kgs`` / ``max_export_kgs`` and the
+    load-shedding ``bounds_ext_heat`` (kg/s) only limit it where the slack
+    feeds the loop with mass (see the concepts/multi_energy page).
 
     Args:
         node_id: water junction to attach to; a missing node is auto-created.

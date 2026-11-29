@@ -95,24 +95,14 @@ def test_build_result_gaplimit_is_optimal_within_tolerance():
     assert result.solver.termination_condition == TerminationCondition.optimal
 
 
-def test_build_result_gaplimit_without_incumbent_is_infeasible():
+def test_build_result_gaplimit_without_incumbent_is_a_failure():
     # GIVEN / WHEN
     result = PyscipoptSolver._build_result("gaplimit", has_solution=False)
 
-    # THEN
-    assert result.solver.status == SolverStatus.warning
-    assert result.solver.termination_condition == TerminationCondition.infeasible
-
-
-def test_build_result_limit_without_incumbent_is_infeasible():
-    """A limit hit with no incumbent must not be read back as a solution, so it
-    is reported as infeasible to surface a diagnostic instead."""
-    # GIVEN / WHEN
-    result = PyscipoptSolver._build_result("timelimit", has_solution=False)
-
-    # THEN
-    assert result.solver.status == SolverStatus.warning
-    assert result.solver.termination_condition == TerminationCondition.infeasible
+    # THEN no solution to read back, but no infeasibility verdict either
+    assert result.solver.status == SolverStatus.aborted
+    assert result.solver.termination_condition == TerminationCondition.other
+    assert result.solver.has_solution is False
 
 
 def _scip_executable_result(message):
@@ -309,3 +299,143 @@ def test_bridge_writeback_matches_a_second_identical_solve(monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@requires_pyscipopt
+def test_multi_period_scip_routes_to_the_bridge_without_classic_exe(monkeypatch):
+    """Regression: the Pyomo multi-period solver called ``pyo.SolverFactory``
+    directly, so ``run_multi_period(..., solver="scip")`` failed with "No
+    executable found for solver 'scip'" where the single-period path falls back
+    to the pyscipopt bridge."""
+    import monee.express as mx
+    from monee.simulation import TimeseriesData, run_multi_period
+
+    # GIVEN no standalone scip executable
+    monkeypatch.setattr(pyo_mod, "_classic_scip_available", lambda: False)
+    net = mx.create_multi_energy_network()
+    b0 = mx.create_bus(net)
+    b1 = mx.create_bus(net)
+    mx.create_line(net, b0, b1, length_m=100, r_ohm_per_m=1e-4, x_ohm_per_m=1e-4)
+    mx.create_ext_power_grid(net, b0)
+    mx.create_power_load(net, b1, p_mw=0.1, q_mvar=0.0, name="load")
+    td = TimeseriesData()
+    td.add_child_series_by_name("load", "p_mw", [0.1, 0.5])
+
+    # WHEN
+    result = run_multi_period(net, td, steps=2, dt_h=1.0, solver="scip")
+
+    # THEN
+    assert result.success
+    assert result.backend_used == "pyomo"
+
+
+def test_build_result_limit_without_incumbent_is_a_failure_not_a_verdict():
+    """Regression: a SCIP time limit without an incumbent was reported as
+    'infeasible' (and a MIS computed), a false verdict about the model.
+    gurobipy reports the same stop as aborted/maxTimeLimit without success."""
+    # GIVEN
+    result = PyscipoptSolver._build_result("timelimit", has_solution=False)
+
+    # WHEN
+    success, report, status, tc = pyo_mod._classify_solve_result(
+        result, None, "scip", phase_label="test"
+    )
+
+    # THEN
+    assert result.solver.termination_condition == TerminationCondition.maxTimeLimit
+    assert result.solver.status == SolverStatus.aborted
+    assert success is False
+    assert report is None
+
+
+def test_build_result_infeasible_or_unbounded_keeps_the_infeasibility_verdict():
+    """Regression: SCIP's 'inforunbd' is a proof about the model, not a limit
+    stop; it fell into the no-incumbent limit branch and lost the diagnosis."""
+    result = PyscipoptSolver._build_result("inforunbd", has_solution=False)
+
+    assert result.solver.termination_condition == TerminationCondition.infeasible
+
+
+def test_build_result_limit_with_incumbent_is_still_a_witness():
+    result = PyscipoptSolver._build_result("timelimit", has_solution=True)
+
+    success, _report, _status, _tc = pyo_mod._classify_solve_result(
+        result, None, "scip", phase_label="test"
+    )
+
+    assert success is True
+
+
+# --------------------------------------------------------------------------- #
+# Limit stops report the incumbent and the dual bound
+# --------------------------------------------------------------------------- #
+
+
+def _nonconvex_shedding(solver_options, net_factory):
+    import monee
+
+    return monee.run_energy_flow_optimization(
+        net_factory(),
+        create_min_load_shedding_problem(
+            bounds_vm=(0.9, 1.1),
+            bounds_pressure=(0.5, 1.5),
+            bounds_t=(0.5, 1.5),
+            include_ext_grids=False,
+            include_storages=False,
+        ),
+        solver=PyomoSolver("scip"),
+        formulation="nonconvex_miqcqp",
+        solver_options=solver_options,
+    )
+
+
+@requires_pyscipopt
+def test_scip_time_limit_reports_the_dual_bound():
+    """Regression: a time-limited SCIP solve gave no figure at all, so a study
+    could not check that the bound brackets another solver's optimum."""
+    from monee.network.mes import create_mv_multi_cigre
+
+    # GIVEN a nonconvex shedding problem SCIP needs about a minute to prove
+    # WHEN
+    result = _nonconvex_shedding({"limits/time": 1.0}, create_mv_multi_cigre)
+
+    # THEN
+    stats = result.solver_stats
+    assert result.termination_condition == "maxTimeLimit"
+    assert math.isfinite(stats["bound"])
+    if result.success:
+        assert stats["obj"] >= stats["bound"]
+    else:
+        assert math.isnan(stats["obj"])
+
+
+@requires_pyscipopt
+def test_scip_limit_stop_returns_the_incumbent_with_bound_and_gap():
+    from monee.network.mes import create_mv_multi_cigre
+
+    # GIVEN SCIP stopped at its first solution, far from the bound (on the
+    # benchmark net the first solution is already optimal)
+    # WHEN
+    result = _nonconvex_shedding({"limits/solutions": 1}, create_mv_multi_cigre)
+
+    # THEN
+    stats = result.solver_stats
+    assert result.success
+    assert result.termination_condition == "maxTimeLimit"
+    assert stats["obj"] == pytest.approx(result.objective)
+    assert stats["bound"] < stats["obj"]
+    assert stats["gap"] == pytest.approx(
+        (stats["obj"] - stats["bound"]) / abs(stats["obj"])
+    )
+    assert stats["gap"] > 0.5
+
+
+@requires_pyscipopt
+def test_scip_optimum_reports_a_closed_gap():
+    # GIVEN / WHEN
+    result = _nonconvex_shedding({}, create_urban_district_net)
+
+    # THEN
+    assert result.termination_condition == "optimal"
+    assert result.solver_stats["obj"] == pytest.approx(result.objective)
+    assert result.solver_stats["gap"] < 1e-6

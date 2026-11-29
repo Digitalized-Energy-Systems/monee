@@ -282,7 +282,7 @@ def test_relaxation_entry_never_recommends_the_running_solver():
     assert entry is not None
     assert "e.g. solver='scip'" not in entry.message
     assert "even under solver='scip'" in entry.message
-    assert "gas_nlp" in entry.message
+    assert "gas_nonconvex_miqcqp" in entry.message
 
     entry_ipopt = _relaxation_entry(network, "ipopt")
     assert "e.g. solver='scip'" in entry_ipopt.message
@@ -408,3 +408,119 @@ def test_result_repr_and_str_are_cp1252_safe():
 
     repr(result).encode("cp1252")
     str(result).encode("cp1252")
+
+
+def _water_line_with_heat_generator(q_mw):
+    import monee.express as mx
+    import monee.model as mm
+
+    net = mm.Network(mm.create_water_grid("w"))
+    j0, j1 = mx.create_water_junction(net), mx.create_water_junction(net)
+    mx.create_water_ext_grid(net, j0, t_k=363.15)
+    mx.create_water_pipe(net, j0, j1, diameter_m=0.1, length_m=200)
+    mx.create_water_sink(net, j1, mass_flow_kgs=1.0)
+    mx.create_heat_generator(net, j1, q_mw=q_mw)
+    return net, j1
+
+
+def test_an_implausible_water_temperature_is_reported():
+    """Regression: a mass-free HeatGenerator at a low-flow junction solved to
+    hundreds of degC with success=True and no finding at all."""
+    import monee
+
+    net, j1 = _water_line_with_heat_generator(q_mw=0.6)
+
+    result = monee.run_energy_flow(net)
+
+    assert result.success
+    hits = [w for w in result.warnings if w.category == "temperature"]
+    assert [w.component for w in hits] == [f"Junction.{j1}"]
+    assert hits[0].value > 473.15
+
+
+def test_a_plausible_water_temperature_is_not_reported():
+    import monee
+
+    net, _ = _water_line_with_heat_generator(q_mw=0.05)
+
+    result = monee.run_energy_flow(net)
+
+    assert result.success
+    assert not [w for w in result.warnings if w.category == "temperature"]
+
+
+def test_the_unused_t_pu_of_a_gas_junction_is_not_reported_as_binding():
+    """Regression: no gas formulation uses a gas junction's t_pu, so in an
+    optimisation it is a free placeholder that Gurobi parks at its 0.3 bound;
+    every economic dispatch reported it as bound_active."""
+    import monee.express as mx
+    from monee.solver.core import _bound_entries
+
+    net = mm.Network(gas_model=mm.create_gas_grid("g"))
+    gas = mx.create_gas_junction(net)
+    water = mx.create_water_junction(net)
+    for nid in (gas, water):
+        net.node_by_id(nid).model.t_pu.value = 0.3
+
+    flagged = [w.component for w in _bound_entries(net, set())]
+
+    assert flagged == [f"Junction.{water}"]
+
+
+def test_the_unused_voltage_of_a_coupler_control_node_is_not_reported():
+    """Regression: a P2H control node inherits Bus voltages that no equation
+    reads, so Gurobi parked its vm_pu_squared at 0.25 and every coupled
+    dispatch reported it as bound_active."""
+    import monee.express as mx
+    from monee.model.formulation.registry import attach_formulations
+    from monee.solver.core import _bound_entries
+
+    net = mm.Network()
+    bus = mx.create_bus(net)
+    cold, hot = mx.create_water_junction(net), mx.create_water_junction(net)
+    mx.create_p2h(
+        net,
+        bus,
+        cold_node_id=cold,
+        hot_node_id=hot,
+        heat_energy_mw=1.0,
+        diameter_m=0.1,
+        efficiency=3.0,
+    )
+    attach_formulations(net, "el_misocp")
+    for node in net.nodes:
+        if hasattr(node.model, "vm_pu_squared"):
+            node.model.vm_pu_squared.value = 0.25
+
+    flagged = [w.component for w in _bound_entries(net, set())]
+
+    assert flagged == [f"Bus.{bus}"]
+
+
+@pytest.mark.parametrize("regulation, flagged", [(0.0, False), (0.5, True)])
+def test_the_free_temperature_of_an_idle_unit_is_not_reported(regulation, flagged):
+    """Regression: an idle P2H passes no water, so its control node's t_pu is
+    free and Gurobi parked it at its bound 2; a running unit's still counts."""
+    import monee.express as mx
+    from monee.model.core import Var
+    from monee.solver.core import _bound_entries
+
+    net = mm.Network()
+    bus = mx.create_bus(net)
+    cold, hot = mx.create_water_junction(net), mx.create_water_junction(net)
+    mx.create_p2h(
+        net,
+        bus,
+        cold_node_id=cold,
+        hot_node_id=hot,
+        heat_energy_mw=1.0,
+        diameter_m=0.1,
+        efficiency=3.0,
+    )
+    node = next(n for n in net.nodes if isinstance(n.model, mm.PowerToHeatControlNode))
+    node.model.regulation = Var(regulation, min=0, max=1)
+    node.model.t_pu.value = 2.0
+
+    found = [w.component for w in _bound_entries(net, set())]
+
+    assert (f"PowerToHeatControlNode.{node.id}" in found) is flagged
