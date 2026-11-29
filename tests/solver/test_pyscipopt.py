@@ -389,6 +389,7 @@ def _nonconvex_shedding(solver_options, net_factory):
     )
 
 
+@pytest.mark.pptest
 @requires_pyscipopt
 def test_scip_time_limit_reports_the_dual_bound():
     """Regression: a time-limited SCIP solve gave no figure at all, so a study
@@ -409,6 +410,7 @@ def test_scip_time_limit_reports_the_dual_bound():
         assert math.isnan(stats["obj"])
 
 
+@pytest.mark.pptest
 @requires_pyscipopt
 def test_scip_limit_stop_returns_the_incumbent_with_bound_and_gap():
     from monee.network.mes import create_mv_multi_cigre

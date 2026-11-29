@@ -1298,6 +1298,7 @@ class CasADiSolver(OperatorEquationAssembly, SolverInterface):
 
         # Inter-step + inter-temporal equations couple this step's variables to
         # the previous step's solved (float) values held in step_state.
+        n_static_rows = len(m.cons)
         if step_state is not None:
             self.process_inter_step_equations(
                 m,
@@ -1316,6 +1317,9 @@ class CasADiSolver(OperatorEquationAssembly, SolverInterface):
                 m.Equations(
                     ext.inter_temporal_equations(network, ignored_nodes, step_state)
                 )
+        # run_timeseries passes a step_state to every step, also when nothing
+        # couples it to the previous one
+        coupled = len(m.cons) > n_static_rows
 
         for ext in network.extensions:
             m.Equations(ext.equations(network, ignored_nodes))
@@ -1355,7 +1359,7 @@ class CasADiSolver(OperatorEquationAssembly, SolverInterface):
         if (
             _checked_start(self.start if start is None else start) == "simulation"
             and optimization_problem is not None
-            and step_state is None
+            and not coupled
             and not warm
         ):
             values = self._simulation_values(input_network, formulation, solver_options)
@@ -1956,6 +1960,7 @@ class CasADiMultiPeriodSolver:
             "monee_casadi_mp",
             f"multi-period solve {self._mp_solve_index} "
             f"(T={steps} periods; window {self._mp_solve_index} under run_mpc)",
+            x0_alt=_consistent_flow_x0(reg, x0),
         )
         self.last_solve_s = time.perf_counter() - t0
         success = bool(stats.get("success", False))
