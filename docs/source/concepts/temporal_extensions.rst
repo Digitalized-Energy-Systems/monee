@@ -2,7 +2,7 @@
 Temporal extensions
 ====================
 
-Three built-in :doc:`network_aspects` model time-dependent physics that a
+Two built-in :doc:`network_aspects` model time-dependent physics that a
 steady-state solve cannot capture:
 
 .. grid:: 1 2 2 2
@@ -15,13 +15,6 @@ steady-state solve cannot capture:
       Smooths temperature propagation: a supply-temperature step-change
       arrives at downstream junctions with a delay and a rounded wavefront.
 
-   .. grid-item-card:: PlugFlowTransport
-      :shadow: sm
-
-      Transport delay of the water in district heating pipes (node method).
-      A supply-temperature front travels with the pipe's residence time and
-      keeps its shape; sequential timeseries only.
-
    .. grid-item-card:: GasLinepack
       :shadow: sm
 
@@ -32,8 +25,6 @@ steady-state solve cannot capture:
 LumpedThermalCapacitance and GasLinepack work identically in
 :doc:`timeseries` simulation and :doc:`multi_period` optimization: the same
 ``net.add_extension()`` call activates them for any solve mode.
-PlugFlowTransport needs the solved previous step and runs in the sequential
-:doc:`timeseries` loop and the :class:`~monee.simulation.Stepper` only.
 
 Under the hood both are plain :class:`~monee.model.extension.core.NetworkAspect`
 subclasses and rely only on the standard temporal hooks (explained in full in
@@ -252,60 +243,7 @@ A junction with thermal mass is a well-mixed tank, so a front that crosses
 for the stored energy and the mean delay, and wrong for the shape: a cold plug
 of a few minutes that travels hours through a district heating network arrives
 as a shallow wave of hours, whatever the step size, and splitting the pipes
-only shrinks the first term. Use :class:`PlugFlowTransport <monee.model.extension.plugflow.PlugFlowTransport>`
-when the shape of a front matters.
-
-----
-
-PlugFlowTransport
-=================
-
-Each water pipe holds its water as an ordered sequence of parcels (mass,
-entry temperature, age). In a step the outflow is the first
-:math:`|\dot m| \Delta t` of the parcels at the downstream end; each parcel
-cools with monee's steady attenuation law for its residence time :math:`a`,
-
-.. math::
-
-   T = T_\text{ext} + \frac{T_\text{entry} - T_\text{ext}}{1 + UA \, a / (M c_p)},
-
-which is the steady pipe law when :math:`a = M / \dot m`, so constant inputs
-reproduce the steady energy flow exactly. Junctions mix instantaneously (the
-node method). The outflow is a piecewise-linear function of the step's own
-flow (its kinks smoothed over ``smoothing`` pipe volumes, default
-:math:`10^{-5}`), so flow changes and reversals within the step are followed
-without lag; a pipe fed by a single pipe receives that pipe's outflow parcels
-in order, so a front keeps its shape across junctions. Behind a mixing
-junction (several feeds, an injection, heat added or taken there, or a pinned
-temperature) the inflow of a step is one parcel at the junction's
-interval-mean temperature, so a front is resolved there at the step size.
-The steady first step fills each pipe with 16 equal parcels whose ages follow
-its flow, so after a flow drop or reversal the outlet ramps through the ages
-of the standing water instead of holding one value. A pipe holds at most 32
-parcels; beyond that the neighbours closest in present temperature merge
-(mass and heat kept), which keeps fronts, the age profile and the size of
-each step's equations bounded however small the step.
-
-The attenuation law is the first-order form of the exponential decay
-:math:`\exp(-UA \, a / (M c_p))` of the Lagrangian node method, kept so that
-plug flow and the steady pipe law agree. The two match while the residence
-time is short against the pipe's thermal time constant :math:`M c_p / UA`;
-water that stands for one time constant keeps half of its excess over the
-ground temperature instead of :math:`1/e`, so long stagnation in small,
-lightly insulated pipes cools too slowly.
-
-.. code-block:: python
-
-   from monee.model import PlugFlowTransport
-
-   net.add_extension(PlugFlowTransport())
-   # step 0 is the steady energy flow; later steps move the pipe contents
-   result = run_timeseries(net, td, steps=96, dt_h=0.25)
-
-Restrictions: attach it instead of LumpedThermalCapacitance (both would
-store the pipe water); it needs an NLP back-end (CasADi/IPOPT, GEKKO, Pyomo
-with IPOPT) and a pipe formulation with the attenuation law (the default
-smooth and the bilinear Darcy-Weisbach formulations), and raises otherwise.
+only shrinks the first term.
 
 ----
 

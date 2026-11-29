@@ -138,11 +138,7 @@ def pipe_attenuation_eqs(branch, mag, ua_c, segment_length_m=None) -> list:
 
 def pipe_outlet_law(branch, grid) -> list:
     r"""Steady insulation loss :math:`t_{out} = T_{ext} + \alpha (t_{in} - T_{ext})`
-    of a water pipe; empty while
-    :class:`~monee.model.extension.plugflow.PlugFlowTransport` states the
-    outlet temperature of the step instead."""
-    if getattr(branch, "_plug_flow_active", False):
-        return []
+    of a water pipe."""
     t_ext = branch.temperature_ext_k / grid.t_ref_k
     return [branch.t_out_pu == t_ext + branch.alpha * (branch.t_in_pu - t_ext)]
 
