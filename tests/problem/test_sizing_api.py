@@ -1,19 +1,25 @@
 """Regressions of the optimization API found while building a pipe/cable
 sizing study: heat-duty semantics, switchable water branches on quadratic
 solvers, list-returning constraints, decision ratings in loading limits,
-add_to_controllable, multi-period post-processing, the velocity report of a
-decision diameter, and shared design decisions across periods."""
+add_to_controllable, multi-period post-processing, the velocity report and the
+smooth-NLP physics of a decision diameter, and shared design decisions across
+periods."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import monee.express as mx
 import monee.model as mm
 import monee.problem as mp
 from monee import run_energy_flow_optimization
+from monee.model.formulation import make_gas_nlp_formulation, make_heat_nlp_formulation
 from monee.model.formulation.common import ensure_velocity_report
-from monee.model.phys.core.hydraulics import calc_pipe_area
+from monee.model.phys.core.hydraulics import (
+    calc_min_diameter_for_mass_flow,
+    calc_pipe_area,
+)
 from monee.problem.core import REGULATION_ATTR
 from monee.problem.utils import line_loading_limit
 from monee.simulation import run_multi_period
@@ -283,6 +289,111 @@ def test_decision_on_off_stays_out_of_the_heat_balance():
     assert [term.degree for term in fixed] == [2, 2]
 
 
+def test_a_decision_on_off_stays_out_of_a_gated_pipes_mass_balance():
+    import casadi as ca
+
+    m_pos, m_neg, z = (ca.SX.sym(n) for n in ("m_pos", "m_neg", "z"))
+    pipe = SimpleNamespace(
+        vars={"mass_flow_pos_kgs": m_pos, "mass_flow_neg_kgs": m_neg, "on_off": z}
+    )
+    compressor = SimpleNamespace(vars={"mass_flow_neg_kgs": m_neg, "on_off": z})
+
+    pipe_terms = mm.Junction().calc_signed_mass_flow([pipe], [], [], water=True)
+    gas_terms = mm.Junction().calc_signed_mass_flow([pipe], [], [])
+    compressor_terms = mm.Junction().calc_signed_mass_flow(
+        [compressor], [], [], water=True
+    )
+
+    # the water pipe formulations gate the flows themselves in any mode; the
+    # smooth gas pipe does not in a simulation, nor does a compressor
+    assert all(ca.depends_on(t, z) is False for t in pipe_terms)
+    assert all(ca.depends_on(t, z) for t in gas_terms + compressor_terms)
+
+
+def test_a_decision_on_off_keeps_the_bus_balance_linear_in_line_flows():
+    """A switched-off branch-flow line keeps only its charging on its
+    terminals; the bus balance removes that instead of multiplying the flow
+    by on_off, which leaves fractional candidates with no power balance."""
+    import casadi as ca
+
+    p, q, z, w = (ca.SX.sym(n) for n in ("p", "q", "z", "w"))
+    bus = mm.Bus(base_kv=20)
+    bus.vm_pu_squared = w
+    line = SimpleNamespace(
+        vars={"p_from_mw": p, "q_from_mvar": q, "on_off": z},
+        _off_flow_is_shunt=True,
+        g_fr_pu=0.01,
+        b_fr_pu=0.2,
+        tap=1.05,
+    )
+    sn = 10.0
+
+    p_term, q_term = bus._branch_power_terms(line, "from", sn)
+
+    assert ca.jacobian(p_term, p).is_one() and ca.jacobian(q_term, q).is_one()
+    shunt_p, shunt_q = 0.01 * sn * w / 1.05**2, -0.2 * sn * w / 1.05**2
+    off = ca.Function(
+        "off",
+        [w],
+        [
+            ca.substitute(
+                ca.vertcat(p_term, q_term),
+                ca.vertcat(p, q, z),
+                ca.vertcat(shunt_p, shunt_q, 0),
+            )
+        ],
+    )
+    assert np.allclose(np.array(off(1.1)).flatten(), 0.0)
+    on = ca.substitute(ca.vertcat(p_term, q_term), z, ca.SX(1))
+    assert ca.is_equal(ca.simplify(on[0] - p), ca.SX(0), 3)
+
+
+@requires_gurobi
+def test_candidate_lines_with_charging_pick_the_cheapest_fixed_design():
+    def build():
+        net = mm.Network()
+        b0, b1 = mx.create_bus(net, base_kv=20), mx.create_bus(net, base_kv=20)
+        mx.create_ext_power_grid(net, b0)
+        mx.create_power_load(net, b1, p_mw=3.0, q_mvar=1.0)
+        lines = {
+            r: mx.create_line(
+                net,
+                b0,
+                b1,
+                4000,
+                r_ohm_per_m=r,
+                x_ohm_per_m=1e-4,
+                c_nf_per_m=0.3,
+                max_i_ka=0.3,
+            )
+            for r in (3e-4, 1e-4)
+        }
+        return net, lines
+
+    # GIVEN two candidate cables with charging, the better one priced
+    objectives = {}
+    for keep in (None, 3e-4, 1e-4):
+        net, lines = build()
+        prob = mp.create_economic_dispatch_problem(ext_grid_cost_default=50.0)
+        prob.candidate_branches([lines.values()])
+        prob.objectives.select(
+            lambda m, c, b=lines[1e-4]: isinstance(c, mm.Branch) and c.id == b
+        ).calculate(lambda ms: sum(4.0 * m.on_off for m in ms))
+        if keep is not None:
+            prob.constraints.select(
+                lambda m, c, k=lines[keep]: isinstance(c, mm.Branch) and c.id == k
+            ).equation(lambda m: m.on_off == 1)
+        result = run_energy_flow_optimization(
+            net, prob, solver="gurobi", formulation="nonconvex_miqcqp"
+        )
+        assert result.success
+        objectives[keep] = result.objective
+
+    assert objectives[None] == pytest.approx(
+        min(objectives[3e-4], objectives[1e-4]), abs=1e-3
+    )
+
+
 # --- constraints -------------------------------------------------------------
 
 
@@ -474,8 +585,9 @@ def _sizing_horizon(solver_options, solver="gurobi"):
 def test_multi_period_limit_stop_returns_the_incumbent_and_gap():
     """Regression: a multi-period solve stopped at a limit raised RuntimeError
     and discarded its incumbent and gap. NodeLimit stops deterministically
-    after the root, where Gurobi holds an incumbent but no proof."""
-    result = _sizing_horizon({"NodeLimit": 0, "Threads": 1})
+    after the root, where Gurobi holds an incumbent but no proof (without
+    presolve and cuts, which close this small instance at the root)."""
+    result = _sizing_horizon({"NodeLimit": 0, "Threads": 1, "Presolve": 0, "Cuts": 0})
 
     stats = result.solver_stats
     assert result.success
@@ -551,6 +663,96 @@ def test_velocity_uses_the_solved_diameter():
 
     expected = -10.0 / (grid.fluid_density_kg_per_m3 * calc_pipe_area(0.2))
     assert pipe.velocity_mps.value == pytest.approx(expected)
+
+
+# --- decision diameter in the smooth NLP ---------------------------------------
+
+
+def _feeder(carrier, diameter_m):
+    """One pipe from a slack to a fixed sink."""
+    if carrier == "heat":
+        net = mm.Network(mm.create_water_grid("water"))
+        slack, sink, pipe = mm.ExtHydrGrid(pressure_pu=1.0, t_k=356), 5.0, mm.WaterPipe
+    else:
+        net = mm.Network(mm.create_gas_grid("gas"))
+        slack, sink, pipe = mm.ExtHydrGrid(pressure_pu=1.0), 0.2, mm.GasPipe
+    n0 = net.node(mm.Junction(), child_ids=[net.child(slack)])
+    n1 = net.node(mm.Junction(), child_ids=[net.child(mm.Sink(mass_flow_kgs=sink))])
+    pid = net.branch(pipe(diameter_m=diameter_m, length_m=500), n0, n1)
+    net.branch_by_id(pid).grid.v_max_mps = 2.0
+    return net, pid
+
+
+def _smallest_diameter(pid):
+    problem = mp.OptimizationProblem()
+    problem.controllable_design(
+        [
+            (
+                "diameter_m",
+                mp.AttributeParameter(
+                    min=lambda a, v: 0.01, max=lambda a, v: 0.3, val=lambda a, v: 0.15
+                ),
+            )
+        ],
+        lambda _m, c: isinstance(c, mm.Branch) and c.id == pid,
+    )
+    objectives = mp.Objectives()
+    objectives.select(lambda _m, c: isinstance(c, mm.Branch) and c.id == pid).calculate(
+        lambda ms: sum(100 * m.diameter_m for m in ms)
+    )
+    problem.objectives = objectives
+    return problem
+
+
+@pytest.mark.parametrize(
+    "carrier, friction",
+    [
+        ("heat", "constant"),
+        ("heat", "hybrid"),
+        ("heat", "nonlinear"),
+        ("gas", "constant"),
+    ],
+)
+def test_decision_diameter_solves_like_the_fixed_one(carrier, friction):
+    make = make_heat_nlp_formulation if carrier == "heat" else make_gas_nlp_formulation
+    frame = "WaterPipe" if carrier == "heat" else "GasPipe"
+    net, pid = _feeder(carrier, 0.15)
+
+    sized = run_energy_flow_optimization(
+        net, _smallest_diameter(pid), formulation=make(friction)
+    )
+    diameter = float(sized.dataframes[frame]["diameter_m"].iloc[0])
+    fixed = run_energy_flow_optimization(
+        _feeder(carrier, diameter)[0],
+        mp.OptimizationProblem(),
+        formulation=make(friction),
+    )
+
+    assert sized.success and fixed.success
+    if carrier == "heat":
+        grid = net.branch_by_id(pid).grid
+        assert diameter == pytest.approx(
+            calc_min_diameter_for_mass_flow(5.0, grid.fluid_density_kg_per_m3, 2.0),
+            rel=1e-4,
+        )
+    for table, column in (
+        (frame, "friction"),
+        (frame, "t_out_pu"),
+        ("Junction", "pressure_pa"),
+    ):
+        if column in sized.dataframes[table]:
+            assert sized.dataframes[table][column].to_numpy() == pytest.approx(
+                fixed.dataframes[table][column].to_numpy(), rel=1e-5
+            )
+
+
+def test_pwl_friction_rejects_a_decision_diameter():
+    net, pid = _feeder("heat", 0.15)
+
+    with pytest.raises(ValueError, match="fixed diameter_m"):
+        run_energy_flow_optimization(
+            net, _smallest_diameter(pid), formulation=make_heat_nlp_formulation("pwl")
+        )
 
 
 # --- design decisions shared across periods -----------------------------------

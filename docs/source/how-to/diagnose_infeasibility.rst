@@ -49,7 +49,7 @@ mistakes cause the vast majority of infeasible solves:
 .. note::
 
    **Disconnected nodes.** Buses or junctions that are topologically
-   disconnected (e.g. because a line or pipe is deactivated) have no path to
+   disconnected (e.g. because a line, pipe or node is deactivated) have no path to
    any slack and make the whole system unsolvable. Plain energy-flow solves
    exclude such components automatically and list each dropped island as a
    frozenset of node ids in ``result.dropped_islands``; a coupler with a port
@@ -147,7 +147,8 @@ Pruned components at solve time
 -------------------------------
 
 When a solve excludes components you created (an island without a slack, a
-dead end stub, a heat only dead end junction), it emits one warning naming
+dead end stub, a heat only dead end junction, the children and branches of a
+switched off node), it emits one warning naming
 the removed components and the rule that removed them, and attaches the same
 text as a ``pruned`` entry on ``result.warnings``. ``net.check()`` reports
 the same situations before solving, so a clean pre-flight means no surprise
@@ -221,7 +222,7 @@ finding is local, a ``component`` and a ``value`` with its magnitude:
      - Components the solve excluded through pruning or ignore logic. The
        entry names each removed component and the rule that removed it (no
        slack or grid forming child in its island, dead end stub, heat only
-       dead end junction); the same text is emitted as a warning at solve
+       dead end junction, switched off node); the same text is emitted as a warning at solve
        time. They show up as NaN or ignored in the result frames, and
        ``net.check()`` reports the same situations before solving.
    * - ``bound_active``
@@ -230,7 +231,11 @@ finding is local, a ``component`` and a ``value`` with its magnitude:
        The bound is shaping the answer; check that it is intentional. A
        variable sitting at its own setpoint bound (an islanding gated
        injection, or a load at the served end of a zero to setpoint gate) is
-       the normal fully served state and is not reported.
+       the normal fully served state and is not reported, nor is the free
+       temperature of an idle coupling unit's control node. Bounds a problem
+       sets are reported too (a bus at the voltage band, a generator
+       curtailed to zero, an exchange cap of zero); limits written as
+       constraints, such as ``line_loading_limit``, are not.
    * - ``temperature``
      - A water junction solved outside 0 to 200 degC. The nodal heat model
        has no physical temperature limit (only the loose ``t_pu`` box), so
