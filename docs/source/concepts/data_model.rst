@@ -781,7 +781,9 @@ Beyond the builder methods, :class:`~monee.model.Network` offers:
 
 - ``activate(component)`` / ``deactivate(component)`` (and the ``*_by_id``
   variants): switch components in and out of the solve; compound-aware, i.e.
-  deactivating a compound deactivates all of its subcomponents. The first
+  deactivating a compound deactivates all of its subcomponents. A
+  deactivated node takes its children, branches and attached compounds out
+  of the solve, along with whatever it cuts off from every slack. The first
   argument of ``activate_by_id`` / ``deactivate_by_id`` is the kind of the
   component, either a container class (``mm.Node``, ``mm.Branch``,
   ``mm.Child``, ``mm.Compound``) or a model class carried by one of them

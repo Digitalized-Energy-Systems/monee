@@ -2005,6 +2005,7 @@ _PRUNE_RULE_HEAT_ONLY = (
     "against"
 )
 _PRUNE_RULE_CUT_COUPLER = "coupler switched off, a port lies in an excluded island"
+_PRUNE_RULE_NODE_OFF = "its node is switched off"
 _PRUNE_MAX_LABELS = 8
 
 
@@ -2627,7 +2628,7 @@ def ignore_compound(compound, ignored_nodes):
 
 
 def generate_real_topology(nx_net, switchable_backup: bool = False):
-    """Copy of *nx_net* without the edges that cannot carry flow: inactive
+    """Copy of *nx_net* without what cannot carry flow: inactive nodes, inactive
     branches and branches pinned open (``on_off == 0``). With
     *switchable_backup* a ``backup=True`` branch stays, since the optimization
     problem promotes its ``on_off`` to a decision only after pruning."""
@@ -2647,6 +2648,9 @@ def generate_real_topology(nx_net, switchable_backup: bool = False):
             and branch.model.on_off == 0
         ):
             net_copy.remove_edge(u, v, key)
+    net_copy.remove_nodes_from(
+        [n for n, data in nx_net.nodes(data=True) if not data["internal_node"].active]
+    )
     return net_copy
 
 
@@ -2687,9 +2691,13 @@ def find_ignored_nodes(  # NOSONAR
     are capped at zero - so keeping it in the solve only leaves unservable
     loads (e.g. an optimization problem's priority floor) that render the
     model infeasible.
+
+    An inactive node is excluded too, together with its children, its branches
+    and every compound attached to it; what it cuts off then has no leading
+    child and is excluded as well.
     """
-    ignored_nodes = set()
-    pruning_rules: dict = {}
+    ignored_nodes = {node.id for node in network.nodes if not node.active}
+    pruning_rules: dict = dict.fromkeys(ignored_nodes, _PRUNE_RULE_NODE_OFF)
     network._pruning_rules = pruning_rules
     network._dropped_islands = []
     network._dropped_demand = []

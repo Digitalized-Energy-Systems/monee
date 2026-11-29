@@ -2,8 +2,11 @@
 
 import math
 
+import pytest
+
 import monee.model as mm
 import monee.problem as mp
+from monee import run_energy_flow
 from monee.model.formulation import EL_MISOCP_FORMULATION
 from monee.network import create_urban_district_net
 from monee.solver import PyomoSolver
@@ -376,3 +379,45 @@ def test_deactivate_chp_compound():
     # heat and gas grids still solved without the CHP
     _assert_jct_solved(result, ids.s2, "s2")
     _assert_jct_solved(result, ids.g1, "G1")
+
+
+def test_deactivate_bus_b2():
+    # GIVEN
+    net, ids = _build()
+    net.deactivate(net.node_by_id(ids.b2))
+
+    # WHEN
+    result = _solve(net)
+
+    # THEN
+    _assert_converge(result)
+
+    # B3/B4 hang off B2 only, so they are cut off with it
+    _assert_bus_nan(result, ids.b3, "B3")
+    _assert_bus_nan(result, ids.b4, "B4")
+    _assert_bus_solved(result, ids.b1, "B1")
+
+
+@pytest.mark.parametrize(
+    ("node", "cut_off", "solved"),
+    [
+        ("g1", ["g2", "g3", "g4"], ["g0"]),
+        ("g2", ["g3"], ["g1", "g4"]),
+        ("s2", ["s3"], ["s1", "r1"]),
+    ],
+)
+def test_deactivate_junction_energy_flow(node, cut_off, solved):
+    # GIVEN
+    net, ids = _build()
+    net.deactivate(net.node_by_id(getattr(ids, node)))
+
+    # WHEN
+    with pytest.warns(UserWarning, match="its node is switched off"):
+        result = run_energy_flow(net)
+
+    # THEN
+    _assert_converge(result)
+    for name in cut_off:
+        _assert_jct_nan(result, getattr(ids, name), name)
+    for name in solved:
+        _assert_jct_solved(result, getattr(ids, name), name)
