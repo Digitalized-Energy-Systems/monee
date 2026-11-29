@@ -2,6 +2,8 @@ import math
 
 import pytest
 
+from tests.util import simbench_net
+
 
 def _switch_fusion_net():
     """4-bus net whose buses 1 and 2 are fused by a closed bus-bus switch."""
@@ -532,12 +534,10 @@ def test_strip_shifts_only_multiples_of_30_degrees():
 
 @pytest.mark.pptest
 def test_from_pandapower_net():
-    import simbench
-
     from monee.io.from_pandapower import from_pandapower_net
 
     # GIVEN
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
+    net = simbench_net("1-LV-rural3--1-no_sw")
 
     # WHEN
     monee_net = from_pandapower_net(net)
@@ -552,13 +552,11 @@ def test_from_pandapower_net():
 
 @pytest.mark.pptest
 def test_sgens_import_as_distinct_generators_without_positive_reactive():
-    import simbench
-
     import monee.model as mm
     from monee.io.from_pandapower import from_pandapower_net
 
     # GIVEN a grid whose buses carry both loads and static generators
-    net = simbench.get_simbench_net("1-MV-rural--0-sw")
+    net = simbench_net("1-MV-rural--0-sw")
     n_sgen = int(net.sgen.in_service.sum())
     assert n_sgen > 0
 
@@ -602,14 +600,12 @@ def test_sgens_import_as_distinct_generators_without_positive_reactive():
 
 @pytest.mark.pptest
 def test_from_pandapower_max_i_ka_overrides_matpower_placeholder():
-    import simbench
-
     import monee.model as mm
     from monee.io.from_pandapower import from_pandapower_net
 
     # GIVEN
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    net_mv = simbench.get_simbench_net("1-MV-rural--0-no_sw")
+    net = simbench_net("1-LV-rural3--1-no_sw")
+    net_mv = simbench_net("1-MV-rural--0-no_sw")
 
     # WHEN
     monee_net = from_pandapower_net(net)

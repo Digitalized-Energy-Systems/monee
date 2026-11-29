@@ -26,7 +26,7 @@ def test_visu_with_monee_bench_net():
 def test_visu_with_cigre_bench_net():
     # GIVEN
     net = create_mv_multi_cigre()
-    result = run_energy_flow(net, solver=PyomoSolver())
+    result = run_energy_flow(net)
 
     # WHEN
     plot_network(result.network, write_to="net.pdf")

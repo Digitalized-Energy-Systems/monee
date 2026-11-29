@@ -1,5 +1,7 @@
 """Shared test helpers; behavior-identical consolidations of duplicated per-file helpers."""
 
+import copy
+import functools
 import math
 
 import monee.express as mx
@@ -7,6 +9,31 @@ import monee.model as mm
 
 WATER_LOOP_PIPE_D = 0.3  # m
 WATER_LOOP_PIPE_L = 100.0  # m
+
+
+@functools.cache
+def _read_simbench_net(code):
+    import simbench
+
+    return simbench.get_simbench_net(code)
+
+
+def simbench_net(code):
+    """A fresh copy of a simbench pandapower grid. Reading one from the CSVs
+    takes about 2 s, so each grid is read once per test run."""
+    return copy.deepcopy(_read_simbench_net(code))
+
+
+@functools.cache
+def _converted_simbench_net(code):
+    from monee.io.from_pandapower import from_pandapower_net
+
+    return from_pandapower_net(simbench_net(code))
+
+
+def simbench_power_net(code):
+    """A fresh monee power network of a simbench grid (see simbench_net)."""
+    return _converted_simbench_net(code).copy()
 
 
 def solver_available(name: str) -> bool:
