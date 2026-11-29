@@ -360,12 +360,9 @@ class SolverResult:
             vis = _display_df(df)
             n = len(vis)
             plural = "instance" if n == 1 else "instances"
-            lines.append("")
-            lines.append(f"  {type_name}  ({n} {plural})")
-            lines.append("  " + SEP)
+            lines.extend(["", f"  {type_name}  ({n} {plural})", "  " + SEP])
             table = vis.to_string(index=False, float_format=lambda x: f"{x:.4g}")
-            for line in table.splitlines():
-                lines.append("  " + line)
+            lines.extend("  " + line for line in table.splitlines())
         if any("id" in df.columns for df in self.dataframes.values()):
             lines.append("")
             lines.append("  " + _ID_COLUMN_HINT)
@@ -1469,17 +1466,18 @@ def _copy_var_values(src, dst) -> None:
     warm start (injection scrubs it to 0), while the kept value lets e.g. a
     rejoining islanded component restart from its last solved point."""
     for key, val in src.__dict__.items():
-        if isinstance(val, (Var, Intermediate)):
-            dst_attr = dst.__dict__.get(key)
-            if isinstance(dst_attr, (Var, Intermediate)):
-                if _is_nan_value(val.value):
-                    continue
-                # First write snapshots the pre-solve (declared) value so
-                # monee.io.native can serialize networks independently of
-                # solve state while .value keeps the warm-start contract.
-                if not hasattr(dst_attr, "_start_value"):
-                    dst_attr._start_value = dst_attr.value
-                dst_attr.value = val.value
+        dst_attr = dst.__dict__.get(key)
+        if (
+            isinstance(val, (Var, Intermediate))
+            and isinstance(dst_attr, (Var, Intermediate))
+            and not _is_nan_value(val.value)
+        ):
+            # First write snapshots the pre-solve (declared) value so
+            # monee.io.native can serialize networks independently of
+            # solve state while .value keeps the warm-start contract.
+            if not hasattr(dst_attr, "_start_value"):
+                dst_attr._start_value = dst_attr.value
+            dst_attr.value = val.value
     # Formulation Vars (signed flows, junction pressures, ...) are re-declared
     # at seed values by ``ensure_var`` on every solve and have no counterpart on
     # the caller's model, so their solved values travel here; a warm start that
@@ -2020,52 +2018,19 @@ def describe_pruning(network, ignored_nodes) -> tuple[str, int] | None:
     dropped and the rule that dropped it, or ``None`` when nothing was pruned.
     Requires :func:`mark_ignored_components` to have run."""
     rules = getattr(network, "_pruning_rules", {})
-    pruned_nodes = [
-        n for n in network.nodes if n.active and (n.id in ignored_nodes or n.ignored)
-    ]
-    pruned_branches = [b for b in network.branches if b.active and b.ignored]
-    pruned_childs = [c for c in network.childs if c.active and c.ignored]
-    cut_couplers = [
-        c
-        for c in network.compounds
-        if c.active and set(c.connected_to.values()) & set(ignored_nodes)
-    ]
-    total = (
-        len(pruned_nodes)
-        + len(pruned_branches)
-        + len(pruned_childs)
-        + len(cut_couplers)
-    )
+    pruned, cut_couplers = _pruned_components(network, ignored_nodes)
+    total = len(pruned) + len(cut_couplers)
     if total == 0:
         return None
 
-    def rule_of(component) -> str:
-        if hasattr(component, "node_id"):
-            key = component.node_id
-        elif hasattr(component, "from_node_id"):
-            key = next(
-                (
-                    nid
-                    for nid in (component.from_node_id, component.to_node_id)
-                    if nid in rules
-                ),
-                None,
-            )
-        else:
-            key = component.id
-        return rules.get(key, "attached to an excluded component")
-
     by_rule: dict[str, list[str]] = {}
-    for comp in pruned_nodes + pruned_childs + pruned_branches:
-        by_rule.setdefault(rule_of(comp), []).append(_component_label(comp))
+    for comp in pruned:
+        by_rule.setdefault(_prune_rule(comp, rules), []).append(_component_label(comp))
     for comp in cut_couplers:
         by_rule.setdefault(_PRUNE_RULE_CUT_COUPLER, []).append(_component_label(comp))
-    parts = []
-    for rule, labels in by_rule.items():
-        shown = ", ".join(labels[:_PRUNE_MAX_LABELS])
-        if len(labels) > _PRUNE_MAX_LABELS:
-            shown += f" and {len(labels) - _PRUNE_MAX_LABELS} more"
-        parts.append(f"{shown} [rule: {rule}]")
+    parts = [
+        f"{_shown_labels(labels)} [rule: {rule}]" for rule, labels in by_rule.items()
+    ]
     message = (
         f"{total} component(s) were excluded from the solve: "
         + "; ".join(parts)
@@ -2082,14 +2047,49 @@ def describe_pruning(network, ignored_nodes) -> tuple[str, int] | None:
     return message, total
 
 
-def _unserved_island_text(network, island, demand) -> str:
-    def shown(labels):
-        text = ", ".join(labels[:_PRUNE_MAX_LABELS])
-        extra = len(labels) - _PRUNE_MAX_LABELS
-        return text + (f" and {extra} more" if extra > 0 else "")
+def _pruned_components(network, ignored_nodes) -> tuple[list, list]:
+    """The pruned nodes, childs and branches, and the couplers cut off."""
+    nodes = [
+        n for n in network.nodes if n.active and (n.id in ignored_nodes or n.ignored)
+    ]
+    childs = [c for c in network.childs if c.active and c.ignored]
+    branches = [b for b in network.branches if b.active and b.ignored]
+    couplers = [
+        c
+        for c in network.compounds
+        if c.active and set(c.connected_to.values()) & set(ignored_nodes)
+    ]
+    return nodes + childs + branches, couplers
 
-    nodes = shown([_component_label(network.node_by_id(n)) for n in sorted(island)])
-    loads = shown([f"{label} {mw:.4g} MW" for label, mw in demand.items()])
+
+def _prune_rule(component, rules) -> str:
+    if hasattr(component, "node_id"):
+        key = component.node_id
+    elif hasattr(component, "from_node_id"):
+        key = next(
+            (
+                nid
+                for nid in (component.from_node_id, component.to_node_id)
+                if nid in rules
+            ),
+            None,
+        )
+    else:
+        key = component.id
+    return rules.get(key, "attached to an excluded component")
+
+
+def _shown_labels(labels) -> str:
+    text = ", ".join(labels[:_PRUNE_MAX_LABELS])
+    extra = len(labels) - _PRUNE_MAX_LABELS
+    return text + (f" and {extra} more" if extra > 0 else "")
+
+
+def _unserved_island_text(network, island, demand) -> str:
+    nodes = _shown_labels(
+        [_component_label(network.node_by_id(n)) for n in sorted(island)]
+    )
+    loads = _shown_labels([f"{label} {mw:.4g} MW" for label, mw in demand.items()])
     return (
         f"The island {nodes} leaves {sum(demand.values()):.4g} MW of demand "
         f"unserved: {loads}"
@@ -2106,16 +2106,21 @@ def _island_demand_mw(network, island) -> dict:
             mw = _demand_mw(child.model, node.grid) if child.active else 0.0
             if mw > 0:
                 demand[_component_label(child)] = mw
-    for branch in network.branches:
-        if (
-            branch.active
-            and hx_is_consuming(branch.model)
-            and {branch.from_node_id, branch.to_node_id} <= island
-        ):
-            mw = branch.model.q_mw_set * (_val(branch.model.regulation) or 0.0)
-            if mw > 0:
-                demand[_component_label(branch)] = mw
+    for branch in _island_consumers(network, island):
+        mw = branch.model.q_mw_set * (_val(branch.model.regulation) or 0.0)
+        if mw > 0:
+            demand[_component_label(branch)] = mw
     return demand
+
+
+def _island_consumers(network, island) -> list:
+    return [
+        branch
+        for branch in network.branches
+        if branch.active
+        and hx_is_consuming(branch.model)
+        and {branch.from_node_id, branch.to_node_id} <= island
+    ]
 
 
 def _demand_mw(model, grid) -> float:
@@ -2223,23 +2228,27 @@ def _model_bound_entries(model, label, attrs=None) -> list[ResultWarning]:
     ]
 
 
+def _node_bound_attrs(node):
+    if isinstance(node.grid, GasGrid):
+        return _GAS_NODE_BOUND_ATTRS
+    if not isinstance(node.model, MultiGridNodeModel):
+        return _NODE_BOUND_ATTRS
+    # an idle unit passes no water, so its temperature is free
+    regulation = _val(getattr(node.model, "regulation", None))
+    if regulation is not None and abs(regulation) <= 1e-6:
+        return _COUPLER_NODE_BOUND_ATTRS - {"t_pu"}
+    return _COUPLER_NODE_BOUND_ATTRS
+
+
 def _bound_entries(network, ignored_nodes) -> list[ResultWarning]:
     entries = []
     for node in network.nodes:
         if ignore_node(node, network, ignored_nodes):
             continue
-        if isinstance(node.grid, GasGrid):
-            attrs = _GAS_NODE_BOUND_ATTRS
-        elif isinstance(node.model, MultiGridNodeModel):
-            attrs = _COUPLER_NODE_BOUND_ATTRS
-            # an idle unit passes no water, so its temperature is free
-            regulation = _val(getattr(node.model, "regulation", None))
-            if regulation is not None and abs(regulation) <= 1e-6:
-                attrs = attrs - {"t_pu"}
-        else:
-            attrs = _NODE_BOUND_ATTRS
         entries += _model_bound_entries(
-            node.model, f"{type(node.model).__name__}.{node.id}", attrs=attrs
+            node.model,
+            f"{type(node.model).__name__}.{node.id}",
+            attrs=_node_bound_attrs(node),
         )
         for child in network.childs_by_ids(node.child_ids):
             if not ignore_child(child, ignored_nodes):

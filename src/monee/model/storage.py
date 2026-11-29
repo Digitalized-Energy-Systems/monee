@@ -120,51 +120,36 @@ class _SocStorage(ChildModel):
         if prev is None:
             prev = getattr(self, self._SOC_INITIAL)
         soc = getattr(self, self._SOC)
-        dispatch = getattr(self, self._DISPATCH)
         # The nodal balance sees regulation * dispatch; integrate the same
         # regulation-scaled quantity so the SoC conserves energy with the grid.
         reg = self.regulation
         unity = _unity_regulation(reg)
-        if self._lossy:
-            if not self._controllable:
-                if not isinstance(dispatch, numbers.Real):
-                    # e.g. a CasADi build-once parameter: no sign to pick the
-                    # efficiency by; run_timeseries falls back to its loop
-                    raise NotImplementedError(
-                        "A lossy storage with a fixed dispatch needs a plain "
-                        "number to choose the charge or discharge efficiency."
-                    )
-                # Plain energy flow: fixed dispatch - sign-based efficiency.
-                p = float(dispatch)
-                delta = (
-                    dt * self.efficiency_charge * p
-                    if p >= 0
-                    else dt * p / self.efficiency_discharge
-                )
-                if not unity:
-                    delta = delta * reg
-                return [soc == prev + delta]
-            charge = getattr(self, self._CHARGE)
-            discharge = getattr(self, self._DISCHARGE)
-            if unity:
-                return [
-                    soc
-                    == prev
-                    + dt * self.efficiency_charge * charge
-                    - dt * discharge / self.efficiency_discharge,
-                ]
-            return [
-                soc
-                == prev
-                + (
-                    dt * self.efficiency_charge * charge
-                    - dt * discharge / self.efficiency_discharge
-                )
-                * reg,
-            ]
+        if not self._lossy:
+            delta = dt * getattr(self, self._DISPATCH)
+            return [soc == prev + (delta if unity else delta * reg)]
+        if not self._controllable:
+            delta = self._fixed_dispatch_delta(dt)
+            return [soc == prev + (delta if unity else delta * reg)]
+        gain = dt * self.efficiency_charge * getattr(self, self._CHARGE)
+        loss = dt * getattr(self, self._DISCHARGE) / self.efficiency_discharge
         if unity:
-            return [soc == prev + dt * dispatch]
-        return [soc == prev + dt * dispatch * reg]
+            return [soc == prev + gain - loss]
+        return [soc == prev + (gain - loss) * reg]
+
+    def _fixed_dispatch_delta(self, dt):
+        """Plain energy flow: fixed dispatch, sign-based efficiency."""
+        dispatch = getattr(self, self._DISPATCH)
+        if not isinstance(dispatch, numbers.Real):
+            # e.g. a CasADi build-once parameter: no sign to pick the
+            # efficiency by; run_timeseries falls back to its loop
+            raise NotImplementedError(
+                "A lossy storage with a fixed dispatch needs a plain "
+                "number to choose the charge or discharge efficiency."
+            )
+        p = float(dispatch)
+        if p >= 0:
+            return dt * self.efficiency_charge * p
+        return dt * p / self.efficiency_discharge
 
 
 @model

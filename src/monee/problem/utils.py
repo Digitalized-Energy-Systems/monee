@@ -104,20 +104,21 @@ def make_node_var_bounds_hook(node_type, attr, squared_attr, bounds, grid_types=
     actual decision variable gets the bound, while reporting Intermediates are
     left alone (a static bound there would be a no-op)."""
     lo, hi = bounds
+    limits = ((attr, (lo, hi)), (squared_attr, (lo * lo, hi * hi)))
+
+    def _selected(component):
+        return (
+            type(component.model) is node_type
+            and component.independent
+            and (grid_types is None or isinstance(component.grid, grid_types))
+        )
 
     def _apply_bounds(network):
-        for component in network.all_components():
-            model = component.model
-            if type(model) is not node_type or not component.independent:
-                continue
-            if grid_types is not None and not isinstance(component.grid, grid_types):
-                continue
-            v = getattr(model, attr, None)
-            vsq = getattr(model, squared_attr, None)
-            if type(v) is Var:
-                v.min, v.max = lo, hi
-            if type(vsq) is Var:
-                vsq.min, vsq.max = lo * lo, hi * hi
+        for component in filter(_selected, network.all_components()):
+            for name, (low, high) in limits:
+                v = getattr(component.model, name, None)
+                if type(v) is Var:
+                    v.min, v.max = low, high
 
     return _apply_bounds
 

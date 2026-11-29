@@ -18,7 +18,7 @@ from monee.model.phys.nonlinear.hf import SPECIFIC_HEAT_CAP_WATER
 from .core import NodeFormulation
 
 
-def velocity_post_process(model, fluid_density_kg_per_m3):
+def velocity_post_process(fluid_density_kg_per_m3):
     r"""Deterministic velocity report :math:`v = \dot m / (\rho A)` for a pipe-like
     branch, as a :class:`PostProcess` so it adds no solver variable/equation.
     ``fluid_density_kg_per_m3`` is the (reference) density the velocity caps use.
@@ -40,9 +40,9 @@ def ensure_velocity_report(model, grid):
     if grid is None:
         return
     if hasattr(grid, "molar_mass"):
-        model.velocity_mps = velocity_post_process(model, reference_gas_density(grid))
+        model.velocity_mps = velocity_post_process(reference_gas_density(grid))
     elif hasattr(grid, "fluid_density_kg_per_m3"):
-        model.velocity_mps = velocity_post_process(model, grid.fluid_density_kg_per_m3)
+        model.velocity_mps = velocity_post_process(grid.fluid_density_kg_per_m3)
         ensure_heat_loss_report(model, grid)
 
 

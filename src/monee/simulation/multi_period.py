@@ -768,6 +768,86 @@ def _period_objective(blocks, periods):
     return sum(terms) if terms else 0
 
 
+def _solve_period_groups(solver, pm, blocks, links, groups):
+    """Solve *groups* one at a time: a global solver's branch and bound over
+    independent periods grows like the product of their trees.
+    ``(status, termination, failed, solver_stats)``; after a success the whole
+    model is active again with the horizon's objective."""
+    from pyomo.opt import SolverStatus
+
+    from monee.solver.pyo import _has_witness, _solve_and_load, _solver_stats
+
+    solved = []
+    for periods in groups:
+        _select_periods(blocks, links, periods)
+        pm.obj.set_value(_period_objective(blocks, periods))
+        solve_result = _solve_and_load(solver, pm)
+        status = solve_result.solver.status
+        tc = solve_result.solver.termination_condition
+        failed = status not in (
+            SolverStatus.ok,
+            SolverStatus.warning,
+            SolverStatus.aborted,
+        ) or not _has_witness(solve_result)
+        solved.append((status, tc, _solver_stats(solve_result, pm, not failed)))
+        if failed:
+            break
+    else:
+        status, tc = next(
+            ((s, c) for s, c, _ in solved if s != SolverStatus.ok), (status, tc)
+        )
+        horizon = set(range(len(blocks)))
+        _select_periods(blocks, links, horizon)
+        pm.obj.set_value(_period_objective(blocks, horizon))
+    obj = sum(st["obj"] for *_, st in solved)
+    bound = sum(st["bound"] for *_, st in solved)
+    stats = {"obj": obj, "bound": bound, "gap": abs(obj - bound) / max(abs(obj), 1e-10)}
+    return status, tc, failed, stats
+
+
+def _multi_period_failure(pm, solver_name, network, steps, outcome, terminal_state):
+    """The ``RuntimeError`` of a failed multi-period solve, with the
+    infeasibility report of the model as it was solved; *outcome* is
+    ``(status, termination)``."""
+    from monee.solver.infeasibility import diagnose_infeasibility
+
+    status, tc = outcome
+    report = diagnose_infeasibility(
+        pm,
+        solver_name=solver_name,
+        compute_mis_flag=False,
+        network=network,
+    )
+    report_str = report.summary()
+    _log.warning(
+        "Multi-period Pyomo solve failed. Infeasibility report:\n%s",
+        report_str,
+    )
+
+    first_t = report.first_violated_period()
+    period_hint = (
+        f"First violated period: t={first_t}.\n" if first_t is not None else ""
+    )
+    terminal_hint = (
+        "  - terminal_state constraints may be infeasible given the "
+        "horizon length or storage capacity.\n"
+        if terminal_state
+        else ""
+    )
+    return RuntimeError(
+        f"Multi-period Pyomo/{solver_name} solve failed "
+        f"(T={steps} periods, status={status}, termination={tc}).\n"
+        f"Common causes:\n"
+        f"  - Problem is physically infeasible (conflicting bounds or "
+        f"insufficient supply).\n"
+        f"{terminal_hint}"
+        f"{period_hint}"
+        f"Tip: set steps=1 and increase incrementally to isolate the "
+        f"first infeasible period.\n\n"
+        f"Infeasibility diagnostics:\n{report_str}"
+    )
+
+
 class PyomoMultiPeriodSolver:
     """Multi-period optimizer on Pyomo + pluggable MILP/NLP. Same two-pass
     structure as :class:`GekkoMultiPeriodSolver`.
@@ -810,12 +890,7 @@ class PyomoMultiPeriodSolver:
         import pyomo.environ as pyo
         from pyomo.opt import SolverStatus
 
-        from monee.solver.pyo import (
-            PyomoSolver,
-            _has_witness,
-            _solve_and_load,
-            _solver_stats,
-        )
+        from monee.solver.pyo import PyomoSolver
 
         steps = _resolve_steps(steps, timeseries_data)
         if timeseries_data is not None:
@@ -900,80 +975,20 @@ class PyomoMultiPeriodSolver:
             if value is not None:
                 solver.options[key] = value
 
-        # A global solver's branch-and-bound over independent periods grows
-        # like the product of their trees, so each group is solved on its own.
-        solved = []
-        for periods in groups:
-            _select_periods(blocks, links, periods)
-            pm.obj.set_value(_period_objective(blocks, periods))
-            solve_result = _solve_and_load(solver, pm)
-            status = solve_result.solver.status
-            tc = solve_result.solver.termination_condition
-            _failed = status not in (
-                SolverStatus.ok,
-                SolverStatus.warning,
-                SolverStatus.aborted,
-            ) or not _has_witness(solve_result)
-            solved.append((status, tc, _solver_stats(solve_result, pm, not _failed)))
-            if _failed:
-                break
-        else:
-            status, tc = next(
-                ((s, c) for s, c, _ in solved if s != SolverStatus.ok), (status, tc)
+        status, tc, failed, stats = _solve_period_groups(
+            solver, pm, blocks, links, groups
+        )
+        if failed:
+            raise _multi_period_failure(
+                pm, self._solver_name, network, steps, (status, tc), terminal_state
             )
-            _select_periods(blocks, links, set(range(steps)))
-            pm.obj.set_value(_period_objective(blocks, range(steps)))
-        obj = sum(st["obj"] for *_, st in solved)
-        bound = sum(st["bound"] for *_, st in solved)
-        stats = {
-            "obj": obj,
-            "bound": bound,
-            "gap": abs(obj - bound) / max(abs(obj), 1e-10),
-        }
-        if not _failed and status == SolverStatus.aborted:
+        if status == SolverStatus.aborted:
             _log.warning(
                 "Multi-period Pyomo/%s solve stopped at a limit (termination=%s); "
                 "using its incumbent, gap %.3g to the bound.",
                 self._solver_name,
                 tc,
                 stats["gap"],
-            )
-        if _failed:
-            from monee.solver.infeasibility import diagnose_infeasibility
-
-            report = diagnose_infeasibility(
-                pm,
-                solver_name=self._solver_name,
-                compute_mis_flag=False,
-                network=network,
-            )
-            report_str = report.summary()
-            _log.warning(
-                "Multi-period Pyomo solve failed. Infeasibility report:\n%s",
-                report_str,
-            )
-
-            first_t = report.first_violated_period()
-            period_hint = (
-                f"First violated period: t={first_t}.\n" if first_t is not None else ""
-            )
-            terminal_hint = (
-                "  - terminal_state constraints may be infeasible given the "
-                "horizon length or storage capacity.\n"
-                if terminal_state
-                else ""
-            )
-            raise RuntimeError(
-                f"Multi-period Pyomo/{self._solver_name} solve failed "
-                f"(T={steps} periods, status={status}, termination={tc}).\n"
-                f"Common causes:\n"
-                f"  - Problem is physically infeasible (conflicting bounds or "
-                f"insufficient supply).\n"
-                f"{terminal_hint}"
-                f"{period_hint}"
-                f"Tip: set steps=1 and increase incrementally to isolate the "
-                f"first infeasible period.\n\n"
-                f"Infeasibility diagnostics:\n{report_str}"
             )
 
         for net_t in net_copies:
@@ -996,7 +1011,7 @@ class PyomoMultiPeriodSolver:
         return MultiPeriodResult(
             net_copies,
             objective=pyo.value(pm.obj),
-            success=not _failed,
+            success=True,
             datetime_index=datetime_index,
             backend_used=self._backend_name,
             solver_used=self._solver_name,

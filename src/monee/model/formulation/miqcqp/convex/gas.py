@@ -255,58 +255,83 @@ def restore_exact_weymouth(network) -> int:
 
     if any(isinstance(ext, GasLinepack) for ext in network.extensions):
         return 0
+    restored = 0
+    for island, members in _epigraph_islands(
+        network, RelaxedWeymouthBranchFormulation, _joins_gas_nodes
+    ):
+        state = _exact_island_state(network, island, members)
+        if state is None:
+            continue
+        _write_island_state(network, members, *state)
+        restored += len(members)
+    return restored
+
+
+def _joins_gas_nodes(network, branch) -> bool:
+    return all(
+        isinstance(network.node_by_id(n).grid, GasGrid)
+        for n in (branch.from_node_id, branch.to_node_id)
+    )
+
+
+def _epigraph_islands(network, formulation_type, couples):
+    """``(island, members)``: the node sets the active, switched-on branches
+    of *formulation_type* connect, and those branches. Left out are islands
+    touching a branch for which ``couples(network, branch)`` holds, with an
+    unsolved flow, or whose epigraph is tight already."""
+    pipes, coupled = _epigraph_branches(network, formulation_type, couples)
+    graph = nx.MultiGraph((b.from_node_id, b.to_node_id) for b in pipes)
+    for island in nx.connected_components(graph):
+        members = [b for b in pipes if b.from_node_id in island]
+        if not (island & coupled) and _restorable(members):
+            yield island, members
+
+
+def _epigraph_branches(network, formulation_type, couples) -> tuple[list, set]:
     pipes, coupled = [], set()
     for b in network.branches:
         if not b.active or b.ignored:
             continue
-        ends = (b.from_node_id, b.to_node_id)
-        if isinstance(b.formulation, RelaxedWeymouthBranchFormulation):
+        if isinstance(b.formulation, formulation_type):
             if value(b.model.on_off) > 0.5:
                 pipes.append(b)
-        elif all(isinstance(network.node_by_id(n).grid, GasGrid) for n in ends):
-            coupled.update(ends)
-    graph = nx.MultiGraph((b.from_node_id, b.to_node_id) for b in pipes)
-    restored = 0
-    for island in nx.connected_components(graph):
-        members = [b for b in pipes if b.from_node_id in island]
-        if island & coupled or any(
-            math.isnan(value(b.model.mass_flow_pos_kgs)) for b in members
-        ):
-            continue
-        if (
-            max(b.formulation.relaxation_gap(b.model) for b in members)
-            <= RESTORE_GAP_TOL
-        ):
-            continue
-        state = _exact_island_state(network, island, members)
-        if state is None:
-            continue
-        flows, psq = state
-        for b, m in zip(members, flows):
-            model = b.model
-            _set(model.mass_flow_pos_kgs, max(m, 0.0))
-            _set(model.mass_flow_neg_kgs, max(-m, 0.0))
-            _set(model.mass_flow_pos_kgs_squared, max(m, 0.0) ** 2)
-            _set(model.mass_flow_neg_kgs_squared, max(-m, 0.0) ** 2)
-            _set(model.mass_flow_kgs, m)
-            if m != 0.0:
-                _set(model.direction, int(m > 0.0))
-            grid = b.grid
-            p_avg = ogfmodel.linearized_pressure_pu(
-                grid, psq[b.from_node_id], psq[b.to_node_id]
-            )[2]
-            _set(
-                model.gas_density_kg_per_m3,
-                ogfmodel.gas_density(
-                    grid,
-                    grid.pressure_ref_pa * p_avg
-                    + getattr(grid, "pressure_ambient_pa", 0.0),
-                ),
-            )
-        for n, val in psq.items():
-            node_model = network.node_by_id(n).model
-            if isinstance(node_model.pressure_squared_pu, Var):
-                node_model.pressure_squared_pu.value = val
-                _set(node_model.pressure_pu, math.sqrt(max(val, 0.0)))
-        restored += len(members)
-    return restored
+        elif couples(network, b):
+            coupled.update((b.from_node_id, b.to_node_id))
+    return pipes, coupled
+
+
+def _restorable(members) -> bool:
+    return (
+        not any(math.isnan(value(b.model.mass_flow_pos_kgs)) for b in members)
+        and max(b.formulation.relaxation_gap(b.model) for b in members)
+        > RESTORE_GAP_TOL
+    )
+
+
+def _write_island_state(network, members, flows, psq) -> None:
+    for b, m in zip(members, flows):
+        model = b.model
+        _set(model.mass_flow_pos_kgs, max(m, 0.0))
+        _set(model.mass_flow_neg_kgs, max(-m, 0.0))
+        _set(model.mass_flow_pos_kgs_squared, max(m, 0.0) ** 2)
+        _set(model.mass_flow_neg_kgs_squared, max(-m, 0.0) ** 2)
+        _set(model.mass_flow_kgs, m)
+        if m:
+            _set(model.direction, int(m > 0.0))
+        grid = b.grid
+        p_avg = ogfmodel.linearized_pressure_pu(
+            grid, psq[b.from_node_id], psq[b.to_node_id]
+        )[2]
+        _set(
+            model.gas_density_kg_per_m3,
+            ogfmodel.gas_density(
+                grid,
+                grid.pressure_ref_pa * p_avg
+                + getattr(grid, "pressure_ambient_pa", 0.0),
+            ),
+        )
+    for n, val in psq.items():
+        node_model = network.node_by_id(n).model
+        if isinstance(node_model.pressure_squared_pu, Var):
+            node_model.pressure_squared_pu.value = val
+            _set(node_model.pressure_pu, math.sqrt(max(val, 0.0)))

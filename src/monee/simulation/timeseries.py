@@ -603,12 +603,9 @@ class TimeseriesResult:
             vis = _display_df(df)
             n = len(vis)
             plural = "instance" if n == 1 else "instances"
-            lines.append("")
-            lines.append(f"  {type_name}  ({n} {plural})")
-            lines.append("  " + SEP)
+            lines.extend(["", f"  {type_name}  ({n} {plural})", "  " + SEP])
             table = vis.to_string(index=False, float_format=lambda x: f"{x:.4g}")
-            for line in table.splitlines():
-                lines.append("  " + line)
+            lines.extend("  " + line for line in table.splitlines())
         return "\n".join(lines)
 
     def _repr_html_(self) -> str:  # NOSONAR
@@ -1216,7 +1213,7 @@ def _warn_on_var_series_targets(
 
 
 def run(  # NOSONAR
-    net: Network,
+    net: Network,  # NOSONAR
     timeseries_data: TimeseriesData | None = None,
     steps: int | None = None,
     step_hooks: list[StepHook | Callable] | None = None,

@@ -4,6 +4,7 @@ Minimises total unserved energy across electrical, gas, and thermal carriers
 (single- or multi-period).
 """
 
+import functools
 import logging
 import math
 import warnings
@@ -641,6 +642,258 @@ def _demand_sink(component) -> bool:
     return type(component.model) is not Sink or type(component.grid) is GasGrid
 
 
+def _add_shedding_controllables(problem, include_ext_grids, include_storages):
+    problem.controllable_demands(REGULATION_ATTR, optional=True)
+    problem.add_hook(_warn_replaced_demand_regulation)
+    problem.controllable_generators(REGULATION_ATTR, optional=True)
+    problem.controllable_cps(REGULATION_ATTR, optional=True)
+    problem.controllable_backup_lines(optional=True)
+    if include_ext_grids:
+        problem.controllable_ext(optional=True)
+    if include_storages:
+        problem.controllable_storages()
+    problem.add_hook(_attach_shed_headroom_validator)
+
+
+def _explicit_weights_hook(problem, weight_for_load):
+    # The solve runs on a copy: weight_for_load gets the caller's model instead.
+    def _resolve_explicit_weights(network):
+        for component in network.all_components():
+            if _is_consuming_demand(component.model):
+                try:
+                    model = _counterpart(problem._applying_source, component).model
+                except (KeyError, ValueError):
+                    model = component.model
+                component.model._explicit_weight = weight_for_load(model)
+
+    return _resolve_explicit_weights
+
+
+def _explicit_weight(model, weight_for_load):
+    if hasattr(model, "_explicit_weight"):
+        return model._explicit_weight
+    return weight_for_load(model)
+
+
+def _add_state_bounds(
+    problem,
+    *,
+    bounds_vm,
+    bounds_pressure,
+    bounds_t,
+    bounds_t_k,
+    pressure_grids,
+    check_vm,
+    check_pressure,
+    check_t,
+):
+    if check_vm:
+        # Bound the actual decision var (vm_pu under the AC NLP, vm_pu_squared
+        # under MISOCP); a static bound on vm_pu alone is a no-op when it is
+        # only a reporting Intermediate.
+        problem.add_hook(make_vm_bounds_hook(bounds_vm))
+    if check_pressure:
+        # Bound the actual decision var (pressure_pu under NLP, pressure_squared_pu
+        # under the linearised gas formulation); a static bound on pressure_pu is
+        # a no-op when it is only a reporting Intermediate.
+        problem.add_hook(
+            make_node_var_bounds_hook(
+                Junction,
+                "pressure_pu",
+                "pressure_squared_pu",
+                bounds_pressure,
+                grid_types=pressure_grids,
+            )
+        )
+    if check_t:
+        problem.bounds(
+            bounds_t,
+            lambda m, g: type(m) is Junction and type(g) is WaterGrid,
+            ["t_pu"],
+            optional=True,
+            looked_for="Junction nodes on a WaterGrid",
+        )
+    if bounds_t_k is not None:
+        problem.add_hook(make_water_temperature_bounds_hook(bounds_t_k))
+
+
+def _shed_weight(model, weights, weight_for_load):
+    if weight_for_load is not None and _is_consuming_demand(model):
+        w = _explicit_weight(model, weight_for_load)
+        if w is not None:
+            return float(w)
+    if isinstance(model, _DEMAND_TYPES):
+        return weights["demand"]
+    # CPs are penalised at the demand weight when include_coupling_points
+    # is on - the input draw is treated as a load on its input carrier.
+    if isinstance(model, _COUPLING_POINT_TYPES):
+        return weights["demand"]
+    # Bare HeatExchanger / PassiveHeatExchanger: route by sign of q_mw_set.
+    if isinstance(model, (HeatExchanger, PassiveHeatExchanger)):
+        key = "generator" if hx_is_generating(model) else "demand"
+        return weights[key]
+    if isinstance(model, _GENERATOR_TYPES):
+        return weights["generator"]
+    return 1
+
+
+def _is_gas_grid(g):
+    # Water-grid Sinks/Sources are heating-loop mass flow, not gas demand;
+    # applying HHV would yield phantom MW-scale shed penalty.
+    if g is None:
+        return False
+    grids = g if isinstance(g, list) else [g]
+    return any(
+        gg is not None and hasattr(gg, "higher_heating_value_kwh_per_kg")
+        for gg in grids
+    )
+
+
+class _ShedObjective:
+    """Models and data of the shedding objective. Like Objectives.select, but
+    water-grid Sinks/Sources (heating loop != gas demand) are left out and the
+    coupling points (opt-in) folded in. ``models`` records what ``data`` reads:
+    each model's grid (Sink/Source HHV lookup) and a coupling point's
+    nameplate input MW."""
+
+    def __init__(self, weights, weight_for_load, include_coupling_points):
+        # Lookups go through weights so the auto-priority-floor can retune.
+        self._weights = weights
+        self._weight_for_load = weight_for_load
+        self._include_coupling_points = include_coupling_points
+        self._types = _DEMAND_TYPES + _GENERATOR_TYPES + _HE_OBJECTIVE_TYPES
+        if include_coupling_points:
+            self._types = self._types + _COUPLING_POINT_TYPES
+        self._grid: dict = {}
+        self._cp_mw: dict = {}
+
+    def models(self, network):
+        self._grid.clear()
+        self._cp_mw.clear()
+        out = self._standard_models(network)
+        if self._include_coupling_points:
+            out += self._coupling_point_models(network)
+        return out
+
+    def _is_objective_model(self, m):
+        # type() is needed for HeatExchanger to exclude SubHE (compound-internal).
+        return isinstance(m, self._types) or type(m) is HeatExchanger
+
+    def _standard_models(self, network):
+        # Standard child/branch loads + generators + HX. Inactive/ignored
+        # components are excluded (mirroring Constraints.select and the CP
+        # loop): their Vars are never registered with the backend, so e.g. an
+        # ignored HeatExchangerLoad's q_mw_delivered would otherwise leak a raw
+        # monee Var into the objective expression.
+        out = []
+        for component in network.all_components():
+            if not component.active or component.ignored:
+                continue
+            model = component.model
+            grid = getattr(component, "grid", None)
+            if not self._is_objective_model(model):
+                continue
+            if isinstance(model, (Sink, Source)) and not _is_gas_grid(grid):
+                continue
+            # CP control nodes also surface here, but their rated MW needs
+            # ``component`` via cp_input_rated_mw: _coupling_point_models.
+            if isinstance(model, _COUPLING_POINT_TYPES):
+                continue
+            out.append(model)
+            self._grid[model] = grid
+        return out
+
+    def _coupling_point_models(self, network):
+        # Control nodes (in network.nodes) + branch CPs.
+        out = []
+        for component in list(network.nodes) + list(network.branches):
+            if not isinstance(component.model, _COUPLING_POINT_TYPES):
+                continue
+            if not component.active or component.ignored:
+                continue
+            cp = cp_input_rated_mw(component)
+            if cp is None:
+                continue
+            model = component.model
+            out.append(model)
+            self._grid[model] = getattr(component, "grid", None)
+            self._cp_mw[model] = cp[1]
+        return out
+
+    def data(self, model):
+        weight = _shed_weight(model, self._weights, self._weight_for_load)
+        gas_factor = None
+        cp_rated = None
+        if isinstance(model, (Sink, Source)):
+            gas_factor = _gas_mw_factor(self._grid.get(model))
+        if isinstance(model, _COUPLING_POINT_TYPES):
+            cp_rated = self._cp_mw.get(model)
+        return (weight, gas_factor, cp_rated)
+
+
+def _make_ext_bounds_hook(model_type, attr, bounds, grid_type=None):
+    # Mirrors the exchange cap onto the Var bounds (same feasible set as
+    # the inequality constraints) so the result validation's bound_active
+    # check can report a binding user cap.
+    lo, hi = bounds
+
+    def _apply_bounds(network):
+        for component in network.all_components():
+            if type(component.model) is not model_type:
+                continue
+            if (
+                grid_type is not None
+                and type(getattr(component, "grid", None)) is not grid_type
+            ):
+                continue
+            var = getattr(component.model, attr, None)
+            if type(var) is Var:
+                var.min, var.max = lo, hi
+
+    return _apply_bounds
+
+
+def _add_ext_grid_bounds(problem, constraints, bounds_el, bounds_gas, bounds_heat):
+    if bounds_el is not None:
+        _add_ext_power_bounds(problem, constraints, bounds_el)
+    for grid_type, bounds, name in (
+        (GasGrid, bounds_gas, "bounds_ext_gas"),
+        (WaterGrid, bounds_heat, "bounds_ext_heat"),
+    ):
+        if bounds is not None:
+            _add_ext_hydr_bounds(problem, constraints, grid_type, bounds, name)
+
+
+def _add_ext_power_bounds(problem, constraints, bounds):
+    # (0, 0) is the deliberate "no exchange at all" case, not the sign slip.
+    if bounds[0] >= 0 and bounds[1] > 0:
+        warnings.warn(
+            f"bounds_ext_el={tuple(bounds)} forbids importing: "
+            "ExtPowerGrid.p_mw follows the load convention, so import is "
+            "negative and export positive. To cap the import at X MW pass "
+            "bounds_ext_el=(-X, 0). With the current bounds an importing "
+            "network can only be balanced by shedding demand. See the "
+            "problems/load_shedding docs page.",
+            stacklevel=4,
+        )
+    constraints.select_types(ExtPowerGrid).equation(
+        lambda m: m.p_mw >= bounds[0]
+    ).equation(lambda m: m.p_mw <= bounds[1])
+    problem.add_hook(_make_ext_bounds_hook(ExtPowerGrid, "p_mw", bounds))
+
+
+def _add_ext_hydr_bounds(problem, constraints, grid_type, bounds, name):
+    constraints.select(
+        lambda c: type(c.grid) is grid_type and type(c.model) is ExtHydrGrid,
+        looked_for=f"ExtHydrGrid components on a {grid_type.__name__} ({name})",
+    ).equation(lambda m: m.mass_flow_kgs >= bounds[0]).equation(
+        lambda m: m.mass_flow_kgs <= bounds[1]
+    )
+    problem.add_hook(
+        _make_ext_bounds_hook(ExtHydrGrid, "mass_flow_kgs", bounds, grid_type=grid_type)
+    )
+
+
 def create_min_load_shedding_problem(
     *,  # NOSONAR
     demand_weight=WEIGHT_DEMAND,
@@ -731,35 +984,14 @@ def create_min_load_shedding_problem(
         "generator": float(generator_weight),
     }
 
-    problem.controllable_demands(REGULATION_ATTR, optional=True)
-    problem.add_hook(_warn_replaced_demand_regulation)
-    problem.controllable_generators(REGULATION_ATTR, optional=True)
-    problem.controllable_cps(REGULATION_ATTR, optional=True)
-    problem.controllable_backup_lines(optional=True)
-    if include_ext_grids:
-        problem.controllable_ext(optional=True)
-    if include_storages:
-        problem.controllable_storages()
+    _add_shedding_controllables(problem, include_ext_grids, include_storages)
 
-    problem.add_hook(_attach_shed_headroom_validator)
-
-    # The solve runs on a copy: weight_for_load gets the caller's model instead.
-    def _resolve_explicit_weights(network):
-        for component in network.all_components():
-            if _is_consuming_demand(component.model):
-                try:
-                    model = _counterpart(problem._applying_source, component).model
-                except (KeyError, ValueError):
-                    model = component.model
-                component.model._explicit_weight = weight_for_load(model)
-
-    def explicit_weight(model):
-        if hasattr(model, "_explicit_weight"):
-            return model._explicit_weight
-        return weight_for_load(model)
-
+    explicit_weight = None
     if weight_for_load is not None:
-        problem.add_hook(_resolve_explicit_weights)
+        problem.add_hook(_explicit_weights_hook(problem, weight_for_load))
+        explicit_weight = functools.partial(
+            _explicit_weight, weight_for_load=weight_for_load
+        )
 
     if auto_priority_floor:
         problem.add_hook(
@@ -768,144 +1000,27 @@ def create_min_load_shedding_problem(
                 alpha=priority_safety_factor,
                 debug=debug,
                 max_line_loading=max_line_loading if check_lp else None,
-                weight_for_load=None if weight_for_load is None else explicit_weight,
+                weight_for_load=explicit_weight,
             )
         )
 
-    if check_vm:
-        # Bound the actual decision var (vm_pu under the AC NLP, vm_pu_squared
-        # under MISOCP); a static bound on vm_pu alone is a no-op when it is
-        # only a reporting Intermediate.
-        problem.add_hook(make_vm_bounds_hook(bounds_vm))
-    if check_pressure:
-        # Bound the actual decision var (pressure_pu under NLP, pressure_squared_pu
-        # under the linearised gas formulation); a static bound on pressure_pu is
-        # a no-op when it is only a reporting Intermediate.
-        problem.add_hook(
-            make_node_var_bounds_hook(
-                Junction,
-                "pressure_pu",
-                "pressure_squared_pu",
-                bounds_pressure,
-                grid_types=pressure_grids,
-            )
-        )
-    if check_t:
-        problem.bounds(
-            bounds_t,
-            lambda m, g: type(m) is Junction and type(g) is WaterGrid,
-            ["t_pu"],
-            optional=True,
-            looked_for="Junction nodes on a WaterGrid",
-        )
-    if bounds_t_k is not None:
-        problem.add_hook(make_water_temperature_bounds_hook(bounds_t_k))
+    _add_state_bounds(
+        problem,
+        bounds_vm=bounds_vm,
+        bounds_pressure=bounds_pressure,
+        bounds_t=bounds_t,
+        bounds_t_k=bounds_t_k,
+        pressure_grids=pressure_grids,
+        check_vm=check_vm,
+        check_pressure=check_pressure,
+        check_t=check_t,
+    )
     if exact_coupler_duty:
         problem.add_hook(_mark_coupler_duty_exact)
 
-    # Lookups go through _weights so the auto-priority-floor can retune.
-    def weight_fn(model):
-        if weight_for_load is not None and _is_consuming_demand(model):
-            w = explicit_weight(model)
-            if w is not None:
-                return float(w)
-        if isinstance(model, _DEMAND_TYPES):
-            return _weights["demand"]
-        # CPs are penalised at the demand weight when include_coupling_points
-        # is on - the input draw is treated as a load on its input carrier.
-        if isinstance(model, _COUPLING_POINT_TYPES):
-            return _weights["demand"]
-        # Bare HeatExchanger / PassiveHeatExchanger: route by sign of q_mw_set.
-        if isinstance(model, (HeatExchanger, PassiveHeatExchanger)):
-            key = "generator" if hx_is_generating(model) else "demand"
-            return _weights[key]
-        if isinstance(model, _GENERATOR_TYPES):
-            return _weights["generator"]
-        return 1
-
-    objective_types = _DEMAND_TYPES + _GENERATOR_TYPES + _HE_OBJECTIVE_TYPES
-    if include_coupling_points:
-        objective_types = objective_types + _COUPLING_POINT_TYPES
-
-    def _is_objective_model(m):
-        # type() is needed for HeatExchanger to exclude SubHE (compound-internal).
-        return isinstance(m, objective_types) or type(m) is HeatExchanger
-
-    def _is_gas_grid(g):
-        # Water-grid Sinks/Sources are heating-loop mass flow, not gas demand;
-        # applying HHV would yield phantom MW-scale shed penalty.
-        if g is None:
-            return False
-        grids = g if isinstance(g, list) else [g]
-        return any(
-            gg is not None and hasattr(gg, "higher_heating_value_kwh_per_kg")
-            for gg in grids
-        )
-
-    # Populated by _objective_models, read by _data_attacher.
-    #   model_to_grid  - Sink/Source HHV lookup (gas grid only).
-    #   model_to_cp_mw - CP nameplate input MW (when include_coupling_points).
-    model_to_grid: dict = {}
-    model_to_cp_mw: dict = {}
-
-    def _objective_models(network):
-        """Like Objectives.select but filters water-grid Sink/Source (heating
-        loop != gas demand) and (opt-in) folds in coupling-point components."""
-        model_to_grid.clear()
-        model_to_cp_mw.clear()
-        out = []
-        # Standard child/branch loads + generators + HX. Inactive/ignored
-        # components are excluded (mirroring Constraints.select and the CP
-        # loop below): their Vars are never registered with the backend, so
-        # e.g. an ignored HeatExchangerLoad's q_mw_delivered would otherwise
-        # leak a raw monee Var into the objective expression.
-        for component in network.all_components():
-            if not component.active or component.ignored:
-                continue
-            model = component.model
-            grid = getattr(component, "grid", None)
-            if not _is_objective_model(model):
-                continue
-            if isinstance(model, (Sink, Source)) and not _is_gas_grid(grid):
-                continue
-            # CP control nodes also surface via all_models_with_grid, but we
-            # need ``component`` (not just ``model``) to compute the rated MW
-            # via cp_input_rated_mw - handled in the dedicated loop below.
-            if isinstance(model, _COUPLING_POINT_TYPES):
-                continue
-            out.append(model)
-            model_to_grid[model] = grid
-        # Opt-in CP coverage: control nodes (in network.nodes) + branch CPs.
-        if include_coupling_points:
-            for component in list(network.nodes) + list(network.branches):
-                if not isinstance(component.model, _COUPLING_POINT_TYPES):
-                    continue
-                if not component.active or component.ignored:
-                    continue
-                cp = cp_input_rated_mw(component)
-                if cp is None:
-                    continue
-                model = component.model
-                out.append(model)
-                model_to_grid[model] = getattr(component, "grid", None)
-                model_to_cp_mw[model] = cp[1]
-        return out
-
-    def _data_attacher(model):
-        weight = weight_fn(model)
-        gas_factor = None
-        cp_rated = None
-        if isinstance(model, (Sink, Source)):
-            gas_factor = _gas_mw_factor(model_to_grid.get(model))
-        if isinstance(model, _COUPLING_POINT_TYPES):
-            cp_rated = model_to_cp_mw.get(model)
-        return (weight, gas_factor, cp_rated)
-
+    shed = _ShedObjective(_weights, weight_for_load, include_coupling_points)
     objectives = Objectives()
-    objectives.with_models(_objective_models).data(_data_attacher).calculate(
-        _calc_objective
-    )
-
+    objectives.with_models(shed.models).data(shed.data).calculate(_calc_objective)
     problem.objectives = objectives
 
     constraints = Constraints()
@@ -915,71 +1030,10 @@ def create_min_load_shedding_problem(
             lambda m: line_loading_limit(m, "from", max_line_loading)
         ).equation(lambda m: line_loading_limit(m, "to", max_line_loading))
 
-    def _make_ext_bounds_hook(model_type, attr, bounds, grid_type=None):
-        # Mirrors the exchange cap onto the Var bounds (same feasible set as
-        # the inequality constraints below) so the result validation's
-        # bound_active check can report a binding user cap.
-        lo, hi = bounds
-
-        def _apply_bounds(network):
-            for component in network.all_components():
-                if type(component.model) is not model_type:
-                    continue
-                if (
-                    grid_type is not None
-                    and type(getattr(component, "grid", None)) is not grid_type
-                ):
-                    continue
-                var = getattr(component.model, attr, None)
-                if type(var) is Var:
-                    var.min, var.max = lo, hi
-
-        return _apply_bounds
-
     if include_ext_grids:
-        if bounds_ext_el is not None:
-            # (0, 0) is the deliberate "no exchange at all" case, not the sign slip.
-            if bounds_ext_el[0] >= 0 and bounds_ext_el[1] > 0:
-                warnings.warn(
-                    f"bounds_ext_el={tuple(bounds_ext_el)} forbids importing: "
-                    "ExtPowerGrid.p_mw follows the load convention, so import is "
-                    "negative and export positive. To cap the import at X MW pass "
-                    "bounds_ext_el=(-X, 0). With the current bounds an importing "
-                    "network can only be balanced by shedding demand. See the "
-                    "problems/load_shedding docs page.",
-                    stacklevel=2,
-                )
-            constraints.select_types(ExtPowerGrid).equation(
-                lambda m: m.p_mw >= bounds_ext_el[0]
-            ).equation(lambda m: m.p_mw <= bounds_ext_el[1])
-            problem.add_hook(_make_ext_bounds_hook(ExtPowerGrid, "p_mw", bounds_ext_el))
-
-        if bounds_ext_gas is not None:
-            constraints.select(
-                lambda c: type(c.grid) is GasGrid and type(c.model) is ExtHydrGrid,
-                looked_for="ExtHydrGrid components on a GasGrid (bounds_ext_gas)",
-            ).equation(lambda m: m.mass_flow_kgs >= bounds_ext_gas[0]).equation(
-                lambda m: m.mass_flow_kgs <= bounds_ext_gas[1]
-            )
-            problem.add_hook(
-                _make_ext_bounds_hook(
-                    ExtHydrGrid, "mass_flow_kgs", bounds_ext_gas, grid_type=GasGrid
-                )
-            )
-
-        if bounds_ext_heat is not None:
-            constraints.select(
-                lambda c: type(c.grid) is WaterGrid and type(c.model) is ExtHydrGrid,
-                looked_for="ExtHydrGrid components on a WaterGrid (bounds_ext_heat)",
-            ).equation(lambda m: m.mass_flow_kgs >= bounds_ext_heat[0]).equation(
-                lambda m: m.mass_flow_kgs <= bounds_ext_heat[1]
-            )
-            problem.add_hook(
-                _make_ext_bounds_hook(
-                    ExtHydrGrid, "mass_flow_kgs", bounds_ext_heat, grid_type=WaterGrid
-                )
-            )
-
+        _add_ext_grid_bounds(
+            problem, constraints, bounds_ext_el, bounds_ext_gas, bounds_ext_heat
+        )
         if bounds_ext_heat_mw is not None:
             bound_water_slack_heat(constraints, bounds_ext_heat_mw, exact=True)
 

@@ -311,10 +311,13 @@ def create_economic_dispatch_problem(
     default, so their split is arbitrary; give either one its own cost."""
     gas_on = gas_cost_default is not None
     heat_on = heat_cost_default is not None
+    multi_carrier = gas_on or heat_on
     _validate(bounds_lp, heat_on, bounds_ext_heat_mw, bounds_t_k)
-    enabled = (
-        {"power"} | ({"gas"} if gas_on else set()) | ({"heat"} if heat_on else set())
-    )
+    enabled = {
+        carrier
+        for carrier, on in (("power", True), ("gas", gas_on), ("heat", heat_on))
+        if on
+    }
     ramps = _ramp_limits(ramp_limit, enabled)
 
     problem = OptimizationProblem(debug=debug)
@@ -325,7 +328,7 @@ def create_economic_dispatch_problem(
         problem,
         objectives,
         constraints,
-        optional=gas_on or heat_on,
+        optional=multi_carrier,
         gen_cost_default=gen_cost_default,
         ext_grid_cost_default=ext_grid_cost_default,
         ext_grid_bounds=ext_grid_bounds,
@@ -343,11 +346,11 @@ def create_economic_dispatch_problem(
             _SUPPLY_ONLY if bounds_ext_heat_mw is _UNSET else bounds_ext_heat_mw,
             _DEFAULT_BOUNDS_T_K if bounds_t_k is _UNSET else bounds_t_k,
         )
-    if dispatch_coupling_points and (gas_on or heat_on):
+    if dispatch_coupling_points and multi_carrier:
         _add_coupling_points(problem, frozenset(enabled), ext_grid_cost_default)
     if include_storages:
         problem.add_hook(_storage_hook(gas_on))
-    _add_ramps(constraints, ramps, optional=gas_on or heat_on)
+    _add_ramps(constraints, ramps, optional=multi_carrier)
     problem.add_hook(_ignored_costs_hook(gas_on, heat_on))
 
     problem.objectives = objectives

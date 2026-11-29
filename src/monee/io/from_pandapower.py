@@ -101,32 +101,11 @@ def _trafo_max_i_ka(net, row):
     return sn_mva * parallel * df / (math.sqrt(3) * vn_kv)
 
 
-def _pp_branch_max_i_ka_overrides(net, bus_to_node, monee_node_ids):
+def _trafo_and_impedance_overrides(net, pair_args, registry) -> dict:
+    """Ratings of the trafos; an impedance only takes its branch slot.
+    ``pair_args`` and ``registry`` are the trailing arguments of
+    :func:`_resolve_branch_pair` and :func:`_register_branch`."""
     overrides = {}
-    kinds = {}
-    meta = {}
-    seen = {}
-
-    if not hasattr(net, "bus"):
-        return overrides, kinds, meta
-
-    live_buses = _live_bus_ids(net)
-
-    skipped_lines = []
-    # to_mpc drops out-of-service lines, so they consume no branch slot.
-    for row in _in_service_rows(net, "line"):
-        pair = _resolve_branch_pair(
-            row.from_bus, row.to_bus, live_buses, bus_to_node, monee_node_ids
-        )
-        if pair is None:
-            skipped_lines.append(row.Index)
-            continue
-        bid = _register_branch("line", row, pair, seen, kinds, meta)
-        max_i_ka = float(row.max_i_ka)
-        parallel = _coerce_positive_int(getattr(row, "parallel", 1))
-        df = _coerce_positive_float(getattr(row, "df", 1.0))
-        overrides[bid] = max_i_ka * parallel * df
-
     # ppc branch order is line, trafo, trafo3w, impedance; trafo3w arms end on
     # a unique star bus and never collide with these pairs, so counting
     # impedances here keeps the parallel keys aligned with to_mpc.
@@ -136,23 +115,46 @@ def _pp_branch_max_i_ka_overrides(net, bus_to_node, monee_node_ids):
     ):
         for row in _in_service_rows(net, table):
             pair = _resolve_branch_pair(
-                getattr(row, from_col),
-                getattr(row, to_col),
-                live_buses,
-                bus_to_node,
-                monee_node_ids,
+                getattr(row, from_col), getattr(row, to_col), *pair_args
             )
             if pair is None:
                 continue
-            bid = _register_branch(table, row, pair, seen, kinds, meta)
-            if table == "trafo":
-                # to_mpc writes a 100 MVA placeholder RATE_A for a trafo
-                # without max_loading_percent; rate it at its sn_mva like
-                # pandapower's own loading_percent (and like the lines above),
-                # in the hv (from-side) current basis.
-                rating = _trafo_max_i_ka(net, row)
-                if rating is not None:
-                    overrides[bid] = rating
+            bid = _register_branch(table, row, pair, *registry)
+            # to_mpc writes a 100 MVA placeholder RATE_A for a trafo without
+            # max_loading_percent; rate it at its sn_mva like pandapower's own
+            # loading_percent (and like the lines), in the hv (from-side)
+            # current basis.
+            rating = _trafo_max_i_ka(net, row) if table == "trafo" else None
+            if rating is not None:
+                overrides[bid] = rating
+    return overrides
+
+
+def _pp_branch_max_i_ka_overrides(net, bus_to_node, monee_node_ids):
+    overrides = {}
+    kinds = {}
+    meta = {}
+    seen = {}
+
+    if not hasattr(net, "bus"):
+        return overrides, kinds, meta
+
+    pair_args = (_live_bus_ids(net), bus_to_node, monee_node_ids)
+    registry = (seen, kinds, meta)
+
+    skipped_lines = []
+    # to_mpc drops out-of-service lines, so they consume no branch slot.
+    for row in _in_service_rows(net, "line"):
+        pair = _resolve_branch_pair(row.from_bus, row.to_bus, *pair_args)
+        if pair is None:
+            skipped_lines.append(row.Index)
+            continue
+        bid = _register_branch("line", row, pair, *registry)
+        max_i_ka = float(row.max_i_ka)
+        parallel = _coerce_positive_int(getattr(row, "parallel", 1))
+        df = _coerce_positive_float(getattr(row, "df", 1.0))
+        overrides[bid] = max_i_ka * parallel * df
+    overrides.update(_trafo_and_impedance_overrides(net, pair_args, registry))
 
     if skipped_lines:
         warnings.warn(

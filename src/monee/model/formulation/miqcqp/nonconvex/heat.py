@@ -12,8 +12,6 @@ true continuous bilinears (:math:`alpha \cdot mag`, :math:`alpha \cdot t_{in}`,
 :math:`direction \cdot t`), so the model needs a global MIQCQP solver.
 """
 
-import math
-
 import networkx as nx
 
 import monee.model.phys.core.hydraulics as hydraulicsmodel
@@ -31,7 +29,7 @@ from ...common import (
     pipe_outlet_law,
 )
 from ...core import BranchFormulation
-from ..convex.gas import RESTORE_GAP_TOL, RelaxedWeymouthBranchFormulation, _set
+from ..convex.gas import RelaxedWeymouthBranchFormulation, _epigraph_islands, _set
 
 
 def _pin_friction_const(model):
@@ -314,50 +312,43 @@ def restore_exact_heat_pressures(network) -> int:
     included (the loop pressure law is not enforced), which the relaxation
     check of :func:`monee.solver.core.validate_result` reports.
     Returns the number of restored branches."""
-    pipes, coupled = [], set()
-    for b in network.branches:
-        if not b.active or b.ignored:
-            continue
-        ends = (b.from_node_id, b.to_node_id)
-        if isinstance(b.formulation, BilinearDarcyWeisbachBranchFormulation):
-            if value(b.model.on_off) > 0.5:
-                pipes.append(b)
-        elif not isinstance(b.model, HeatExchanger) and all(
-            isinstance(network.node_by_id(n).grid, WaterGrid) for n in ends
-        ):
-            coupled.update(ends)
-    graph = nx.MultiGraph((b.from_node_id, b.to_node_id) for b in pipes)
     restored = 0
-    for island in nx.connected_components(graph):
-        members = [b for b in pipes if b.from_node_id in island]
+    for island, members in _epigraph_islands(
+        network, BilinearDarcyWeisbachBranchFormulation, _joins_water_nodes
+    ):
         refs = [
             n
             for n in island
             if not isinstance(network.node_by_id(n).model.pressure_pu, Var)
         ]
-        if (
-            island & coupled
-            or len(refs) != 1
-            or len(members) != len(island) - 1
-            or any(math.isnan(value(b.model.mass_flow_pos_kgs)) for b in members)
-            or max(b.formulation.relaxation_gap(b.model) for b in members)
-            <= RESTORE_GAP_TOL
-        ):
+        if len(refs) != 1 or len(members) != len(island) - 1:
             continue
-        by_ends = {frozenset((b.from_node_id, b.to_node_id)): b for b in members}
-        pressure = {refs[0]: value(network.node_by_id(refs[0]).model.pressure_pu)}
-        for u, v in nx.bfs_edges(nx.Graph(graph.subgraph(island)), refs[0]):
-            b = by_ends[frozenset((u, v))]
-            drop = _exact_drop_pu(b)
-            pressure[v] = (
-                pressure[u] - drop if u == b.from_node_id else pressure[u] + drop
-            )
-        for b in members:
-            model = b.model
-            _set(model.mass_flow_pos_kgs_squared, value(model.mass_flow_pos_kgs) ** 2)
-            _set(model.mass_flow_neg_kgs_squared, value(model.mass_flow_neg_kgs) ** 2)
-        for n, p in pressure.items():
-            if n != refs[0]:
-                network.node_by_id(n).model.pressure_pu.value = p
+        _write_tree_pressures(network, refs[0], members)
         restored += len(members)
     return restored
+
+
+def _joins_water_nodes(network, branch) -> bool:
+    return not isinstance(branch.model, HeatExchanger) and all(
+        isinstance(network.node_by_id(n).grid, WaterGrid)
+        for n in (branch.from_node_id, branch.to_node_id)
+    )
+
+
+def _write_tree_pressures(network, ref, members) -> None:
+    """Exact squared flows of the tree *members* and the pressures propagated
+    from the pinned node *ref*."""
+    by_ends = {frozenset((b.from_node_id, b.to_node_id)): b for b in members}
+    tree = nx.Graph((b.from_node_id, b.to_node_id) for b in members)
+    pressure = {ref: value(network.node_by_id(ref).model.pressure_pu)}
+    for u, v in nx.bfs_edges(tree, ref):
+        b = by_ends[frozenset((u, v))]
+        drop = _exact_drop_pu(b)
+        pressure[v] = pressure[u] - drop if u == b.from_node_id else pressure[u] + drop
+    for b in members:
+        model = b.model
+        _set(model.mass_flow_pos_kgs_squared, value(model.mass_flow_pos_kgs) ** 2)
+        _set(model.mass_flow_neg_kgs_squared, value(model.mass_flow_neg_kgs) ** 2)
+    for n, p in pressure.items():
+        if n != ref:
+            network.node_by_id(n).model.pressure_pu.value = p

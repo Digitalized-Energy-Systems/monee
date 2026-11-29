@@ -112,7 +112,7 @@ def create_el_branch(
 
 
 def create_line(
-    network: mm.Network,
+    network: mm.Network,  # NOSONAR
     from_node_id,
     to_node_id,
     length_m,
