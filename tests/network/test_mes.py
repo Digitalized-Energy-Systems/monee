@@ -876,7 +876,9 @@ def test_generate_mes_storage_capabilities_timeseries():
     # GIVEN
     from monee.io.from_simbench import obtain_simbench_profile_by_pp_net
 
-    full_el_td = obtain_simbench_profile_by_pp_net(simbench_net("1-LV-semiurb4--0-no_sw"))
+    full_el_td = obtain_simbench_profile_by_pp_net(
+        simbench_net("1-LV-semiurb4--0-no_sw")
+    )
     mn = simbench_power_net("1-LV-semiurb4--0-no_sw")
     mes = generate_supply_return_mes_based_on_power_net(
         mn,
