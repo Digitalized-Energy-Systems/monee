@@ -14,6 +14,8 @@ import pandas
 from monee.model import Network
 from monee.model.core import Var
 from monee.model.extension.islanding.core import NetworkIslandingConfig
+from monee.model.formulation.miqcqp.convex.gas import restore_exact_weymouth
+from monee.model.formulation.miqcqp.nonconvex.heat import restore_exact_heat_pressures
 from monee.model.formulation.registry import attach_formulations
 from monee.simulation.result_utils import (
     build_attribute_frame as _build_attribute_frame,
@@ -45,12 +47,15 @@ from monee.simulation.timeseries import (
 # surface (the simulation layer renders the same kind of result tables).
 from monee.solver.core import (
     SolverResult,
+    _emit_validation_summary,
     _find_model,
     apply_child_overwrites,
+    apply_post_process_all,
     find_ignored_nodes,
     inject_vars,
     mark_ignored_components,
     mark_slacks_and_prescriptions,
+    relaxation_entries,
     sync_compounds,
     withdraw_vars,
 )
@@ -102,7 +107,7 @@ def _prepare_period(
             mark_ignored_components(net_t, ignored_nodes)
 
     if optimization_problem is not None:
-        optimization_problem._apply(net_t)
+        optimization_problem._apply(net_t, source=network._caller)
 
     apply_child_overwrites(net_t, net_t.nodes, ignored_nodes)
 
@@ -203,6 +208,13 @@ class MultiPeriodResult:
         aux_objective: ``objective - user_objective`` (the internal auxiliary
             terms); ``None`` whenever ``user_objective`` is.
         success: ``True`` if the solver reported a feasible solution.
+        solver_stats: Back-end figures of the horizon-wide solve; the Pyomo
+            back-end reports ``obj``, ``bound`` and ``gap`` (NaN where the
+            solver has none), the others leave it empty.
+        period_warnings: Per period, the ``relaxation``
+            :class:`~monee.solver.core.ResultWarning` entries of a convex
+            relaxation left slack after the exact restore (``warnings``
+            flattens them; ``get_period_result(t).warnings`` holds period t's).
     """
 
     def __init__(
@@ -216,8 +228,11 @@ class MultiPeriodResult:
         solver_status: str | None = None,
         termination_condition: str | None = None,
         user_objective: float | None = None,
+        solver_stats: dict | None = None,
     ) -> None:
         self._net_copies = net_copies
+        self.solver_stats = solver_stats or {}
+        self.period_warnings: list[list] = [[] for _ in net_copies]
         self.objective = objective
         self.user_objective = user_objective
         self.aux_objective = (
@@ -241,6 +256,10 @@ class MultiPeriodResult:
     @property
     def T(self) -> int:  # NOSONAR
         return len(self._net_copies)
+
+    @property
+    def warnings(self) -> list:
+        return [w for period in self.period_warnings for w in period]
 
     def _make_index(self, _labels=None) -> pandas.Index:
         # The full-period index is used regardless of *_labels*: every period
@@ -291,6 +310,7 @@ class MultiPeriodResult:
             termination_condition=self.termination_condition,
             backend_used=self.backend_used,
             solver_used=self.solver_used,
+            warnings=list(self.period_warnings[t]),
         )
 
     def _temporal_lines(self) -> list[str]:  # NOSONAR
@@ -399,11 +419,13 @@ class MultiPeriodResult:
 @dataclass
 class _TwoPassBackend:
     """Backend-specific callbacks of :func:`_assemble_two_pass`:
-    ``inject(net_t, ignored_t, t)``, ``process_branches(net_t, ignored_t) ->
-    ctx`` (may collect objective expressions), ``sink_objective(ctx)`` (called
-    between the OXF components and the inter-period equations),
-    ``add_equations(eqs)``, ``add_terminal(var, target)`` and the optional
-    ``begin_period(t)``, invoked before each period's equation pass."""
+    ``inject(net_t, ignored_t, t)``, ``process_branches(m_t, net_t, ignored_t)
+    -> ctx`` (may collect objective expressions), ``sink_objective(ctx)``
+    (called between the OXF components and the inter-period equations),
+    ``add_equations(eqs)``, ``add_terminal(var, target)``, the optional
+    ``begin_period(t)``, invoked before each period's equation pass, and the
+    optional ``period_model(t)``, the container of period t's own equations
+    (default: the model itself; inter-period equations always go there)."""
 
     inject: Callable
     process_branches: Callable
@@ -411,6 +433,7 @@ class _TwoPassBackend:
     add_equations: Callable
     add_terminal: Callable
     begin_period: Callable | None = None
+    period_model: Callable | None = None
 
 
 def _prepare_periods(
@@ -507,18 +530,19 @@ def _assemble_two_pass(
             dt_h=dt_h_list[t],
             initial_state=initial_state,
         )
+        m_t = m if backend.period_model is None else backend.period_model(t)
 
         single.init_branches(net_t.branches)
-        single.process_equations_nodes_childs(m, net_t, net_t.nodes, ignored_t)
-        branch_ctx = backend.process_branches(net_t, ignored_t)
-        single.process_equations_compounds(m, net_t, net_t.compounds, ignored_t)
+        single.process_equations_nodes_childs(m_t, net_t, net_t.nodes, ignored_t)
+        branch_ctx = backend.process_branches(m_t, net_t, ignored_t)
+        single.process_equations_compounds(m_t, net_t, net_t.compounds, ignored_t)
 
         if optimization_problem is not None:
             single.process_oxf_components(
-                m, net_t, optimization_problem, period_index=t
+                m_t, net_t, optimization_problem, period_index=t
             )
         else:
-            single.process_internal_oxf_components(m, net_t)
+            single.process_internal_oxf_components(m_t, net_t)
 
         backend.sink_objective(branch_ctx)
 
@@ -610,10 +634,10 @@ class GekkoMultiPeriodSolver:
                 ignored_t,
             )
 
-        def _process_branches(net_t, ignored_t):
+        def _process_branches(m_t, net_t, ignored_t):
             objs_exprs: list = []
             _single.process_equations_branches(
-                m, net_t, net_t.branches, ignored_t, objs_exprs
+                m_t, net_t, net_t.branches, ignored_t, objs_exprs
             )
             return objs_exprs
 
@@ -675,6 +699,9 @@ class GekkoMultiPeriodSolver:
                 net_t.compounds,
                 net_t,
             )
+            restore_exact_weymouth(net_t)
+            restore_exact_heat_pressures(net_t)
+            apply_post_process_all(net_t.nodes, net_t.branches, net_t.compounds, net_t)
 
         return MultiPeriodResult(
             net_copies,
@@ -689,12 +716,161 @@ class GekkoMultiPeriodSolver:
 # Pyomo multi-period solver
 
 
+def _period_groups(pm, blocks) -> tuple[list[set[int]], list[tuple]]:
+    """The groups of periods that the model-level constraints (inter-period
+    and extension equations, terminal pins) link, and each such constraint
+    with the periods it reads. A constraint on a variable outside the period
+    blocks links all periods."""
+    import pyomo.environ as pyo
+    from pyomo.core.expr import identify_variables
+
+    owner = {id(block): t for t, block in enumerate(blocks)}
+    root = list(range(len(blocks)))
+
+    def find(t):
+        while root[t] != t:
+            root[t] = root[root[t]]
+            t = root[t]
+        return t
+
+    links = []
+    for con in pm.component_data_objects(
+        pyo.Constraint, active=True, descend_into=False
+    ):
+        reads = {
+            owner.get(id(var.parent_block()))
+            for var in identify_variables(con.body, include_fixed=False)
+        }
+        if None in reads:
+            return [set(range(len(blocks)))], []
+        for t in reads:
+            root[find(t)] = find(min(reads))
+        links.append((con, reads))
+    groups: dict = {}
+    for t in range(len(blocks)):
+        groups.setdefault(find(t), set()).add(t)
+    return list(groups.values()), links
+
+
+def _select_periods(blocks, links, periods) -> None:
+    for t, block in enumerate(blocks):
+        (block.activate if t in periods else block.deactivate)()
+    for con, reads in links:
+        (con.activate if reads <= periods else con.deactivate)()
+
+
+def _period_objective(blocks, periods):
+    terms = [
+        e
+        for t in sorted(periods)
+        for e in blocks[t].user_obj_exprs + blocks[t].aux_obj_exprs
+    ]
+    return sum(terms) if terms else 0
+
+
+def _solve_period_groups(solver, pm, blocks, links, groups):
+    """Solve *groups* one at a time: a global solver's branch and bound over
+    independent periods grows like the product of their trees.
+    ``(status, termination, failed, solver_stats)``; after a success the whole
+    model is active again with the horizon's objective."""
+    from pyomo.opt import SolverStatus
+
+    from monee.solver.pyo import _has_witness, _solve_and_load, _solver_stats
+
+    solved = []
+    for periods in groups:
+        _select_periods(blocks, links, periods)
+        pm.obj.set_value(_period_objective(blocks, periods))
+        solve_result = _solve_and_load(solver, pm)
+        status = solve_result.solver.status
+        tc = solve_result.solver.termination_condition
+        failed = status not in (
+            SolverStatus.ok,
+            SolverStatus.warning,
+            SolverStatus.aborted,
+        ) or not _has_witness(solve_result)
+        solved.append((status, tc, _solver_stats(solve_result, pm, not failed)))
+        if failed:
+            break
+    else:
+        status, tc = next(
+            ((s, c) for s, c, _ in solved if s != SolverStatus.ok), (status, tc)
+        )
+        horizon = set(range(len(blocks)))
+        _select_periods(blocks, links, horizon)
+        pm.obj.set_value(_period_objective(blocks, horizon))
+    obj = sum(st["obj"] for *_, st in solved)
+    bound = sum(st["bound"] for *_, st in solved)
+    stats = {"obj": obj, "bound": bound, "gap": abs(obj - bound) / max(abs(obj), 1e-10)}
+    return status, tc, failed, stats
+
+
+def _multi_period_failure(pm, solver_name, network, steps, outcome, terminal_state):
+    """The ``RuntimeError`` of a failed multi-period solve, with the
+    infeasibility report of the model as it was solved; *outcome* is
+    ``(status, termination)``."""
+    from monee.solver.infeasibility import diagnose_infeasibility
+
+    status, tc = outcome
+    report = diagnose_infeasibility(
+        pm,
+        solver_name=solver_name,
+        compute_mis_flag=False,
+        network=network,
+    )
+    report_str = report.summary()
+    _log.warning(
+        "Multi-period Pyomo solve failed. Infeasibility report:\n%s",
+        report_str,
+    )
+
+    first_t = report.first_violated_period()
+    period_hint = (
+        f"First violated period: t={first_t}.\n" if first_t is not None else ""
+    )
+    terminal_hint = (
+        "  - terminal_state constraints may be infeasible given the "
+        "horizon length or storage capacity.\n"
+        if terminal_state
+        else ""
+    )
+    return RuntimeError(
+        f"Multi-period Pyomo/{solver_name} solve failed "
+        f"(T={steps} periods, status={status}, termination={tc}).\n"
+        f"Common causes:\n"
+        f"  - Problem is physically infeasible (conflicting bounds or "
+        f"insufficient supply).\n"
+        f"{terminal_hint}"
+        f"{period_hint}"
+        f"Tip: set steps=1 and increase incrementally to isolate the "
+        f"first infeasible period.\n\n"
+        f"Infeasibility diagnostics:\n{report_str}"
+    )
+
+
 class PyomoMultiPeriodSolver:
     """Multi-period optimizer on Pyomo + pluggable MILP/NLP. Same two-pass
-    structure as :class:`GekkoMultiPeriodSolver`."""
+    structure as :class:`GekkoMultiPeriodSolver`.
 
-    def __init__(self, solver_name: str = "scip"):
+    ``solver_options`` (e.g. ``{"TimeLimit": 900, "MIPGap": 1e-4}``) are passed
+    to the solver as given; :meth:`solve_multi_period` takes a per-call dict
+    merged over them, where ``None`` drops a key. Unlike the single-period
+    :class:`~monee.solver.pyo.PyomoSolver`, no module presets apply. A solve
+    stopped at a limit with an incumbent returns it with ``success=True``, its
+    ``termination_condition`` (e.g. ``maxTimeLimit``) and ``obj``/``bound``/
+    ``gap`` in ``solver_stats``.
+
+    Each period is a Pyomo block; periods that no inter-period equation links
+    (no storage, linepack, design variable, temporal constraint, ...) are
+    solved one group at a time, each solve with the full ``solver_options``.
+    The ``solver_stats`` then sum the groups' objectives and bounds, so a
+    relative gap limit holds for the horizon as well when the groups'
+    objectives share a sign; the termination is that of the first group
+    stopped at a limit, if any."""
+
+    def __init__(self, solver_name: str = "scip", solver_options: dict | None = None):
         self._solver_name = solver_name
+        self._solver_options = dict(solver_options or {})
         self._backend_name = "pyomo"
 
     def solve_multi_period(
@@ -708,10 +884,11 @@ class PyomoMultiPeriodSolver:
         initial_state: dict | None = None,
         terminal_state: dict | None = None,
         formulation=None,
+        solver_options: dict | None = None,
     ) -> MultiPeriodResult:
         """Build and solve a multi-period optimization in a single Pyomo model."""
         import pyomo.environ as pyo
-        from pyomo.opt import SolverStatus, TerminationCondition
+        from pyomo.opt import SolverStatus
 
         from monee.solver.pyo import PyomoSolver
 
@@ -723,17 +900,26 @@ class PyomoMultiPeriodSolver:
         pm = pyo.ConcreteModel()
         pm.cons = pyo.ConstraintList()
         pm._monee_network = network
-        # Split user vs aux objectives so a future lex extension can separate
-        # them; multi-period currently solves the single-phase sum.
-        pm.user_obj_exprs: list = []
-        pm.aux_obj_exprs: list = []
+        blocks: list = []
+
+        def _period_block(t):
+            while len(blocks) <= t:
+                block = pyo.Block(concrete=True)
+                pm.add_component(f"period_{len(blocks)}", block)
+                block.cons = pyo.ConstraintList()
+                # Split user vs aux objectives so a future lex extension can
+                # separate them; multi-period currently solves their sum.
+                block.user_obj_exprs = []
+                block.aux_obj_exprs = []
+                blocks.append(block)
+            return blocks[t]
 
         _single = PyomoSolver()
 
         def _inject(net_t, ignored_t, t):
             inject_vars(
                 lambda model, comp, cat, _t=t: PyomoSolver.inject_pyomo_vars_attr(
-                    pm,
+                    _period_block(_t),
                     model,
                     prefix=f"{cat}_{comp.id}_t{_t}",
                 ),
@@ -761,78 +947,48 @@ class PyomoMultiPeriodSolver:
             formulation,
             _TwoPassBackend(
                 inject=_inject,
-                process_branches=lambda net_t, ignored_t: (
+                process_branches=lambda m_t, net_t, ignored_t: (
                     _single.process_equations_branches(
-                        pm, net_t, net_t.branches, ignored_t
+                        m_t, net_t, net_t.branches, ignored_t
                     )
                 ),
                 sink_objective=lambda _ctx: None,
                 add_equations=lambda eqs: _single._add_equations(pm, eqs),
                 add_terminal=lambda var, target: pm.cons.add(var == target),
                 begin_period=_begin_period,
+                period_model=_period_block,
             ),
         )
 
-        all_exprs = pm.user_obj_exprs + pm.aux_obj_exprs
-        obj_expr = sum(all_exprs) if all_exprs else 0
-        pm.obj = pyo.Objective(expr=obj_expr, sense=pyo.minimize)
+        groups, links = _period_groups(pm, blocks)
+        pm.obj = pyo.Objective(expr=0, sense=pyo.minimize)
 
-        _log.info("Solving multi-period problem (T=%d) ...", steps)
+        _log.info(
+            "Solving multi-period problem (T=%d, %d independent period group(s)) ...",
+            steps,
+            len(groups),
+        )
         # Same resolution as the single-period backend: falls back to the
         # pyscipopt bridge when only the SCIP Python bindings are installed.
         solver = PyomoSolver._make_solver(self._solver_name)
-        solve_result = solver.solve(pm)
+        for key, value in {**self._solver_options, **(solver_options or {})}.items():
+            if value is not None:
+                solver.options[key] = value
 
-        _ok_terminations = {
-            TerminationCondition.optimal,
-            TerminationCondition.locallyOptimal,
-            TerminationCondition.globallyOptimal,
-            TerminationCondition.feasible,
-        }
-        _failed = (
-            solve_result.solver.status
-            not in (
-                SolverStatus.ok,
-                SolverStatus.warning,
-            )
-            or solve_result.solver.termination_condition not in _ok_terminations
+        status, tc, failed, stats = _solve_period_groups(
+            solver, pm, blocks, links, groups
         )
-        if _failed:
-            from monee.solver.infeasibility import diagnose_infeasibility
-
-            report = diagnose_infeasibility(
-                pm,
-                solver_name=self._solver_name,
-                compute_mis_flag=False,
-                network=network,
+        if failed:
+            raise _multi_period_failure(
+                pm, self._solver_name, network, steps, (status, tc), terminal_state
             )
-            report_str = report.summary()
+        if status == SolverStatus.aborted:
             _log.warning(
-                "Multi-period Pyomo solve failed. Infeasibility report:\n%s",
-                report_str,
-            )
-
-            first_t = report.first_violated_period()
-            period_hint = (
-                f"First violated period: t={first_t}.\n" if first_t is not None else ""
-            )
-            terminal_hint = (
-                "  - terminal_state constraints may be infeasible given the "
-                "horizon length or storage capacity.\n"
-                if terminal_state
-                else ""
-            )
-            raise RuntimeError(
-                f"Multi-period Pyomo/{self._solver_name} solve failed "
-                f"(T={steps} periods, status={solve_result.solver.status}).\n"
-                f"Common causes:\n"
-                f"  - Problem is physically infeasible (conflicting bounds or "
-                f"insufficient supply).\n"
-                f"{terminal_hint}"
-                f"{period_hint}"
-                f"Tip: set steps=1 and increase incrementally to isolate the "
-                f"first infeasible period.\n\n"
-                f"Infeasibility diagnostics:\n{report_str}"
+                "Multi-period Pyomo/%s solve stopped at a limit (termination=%s); "
+                "using its incumbent, gap %.3g to the bound.",
+                self._solver_name,
+                tc,
+                stats["gap"],
             )
 
         for net_t in net_copies:
@@ -843,19 +999,26 @@ class PyomoMultiPeriodSolver:
                 net_t.compounds,
                 net_t,
             )
+            restore_exact_weymouth(net_t)
+            restore_exact_heat_pressures(net_t)
+            apply_post_process_all(net_t.nodes, net_t.branches, net_t.compounds, net_t)
 
+        user_exprs = [e for block in blocks for e in block.user_obj_exprs]
         user_objective = None
-        if pm.user_obj_exprs:
-            user_objective = pyo.value(sum(pm.user_obj_exprs), exception=False)
+        if user_exprs:
+            user_objective = pyo.value(sum(user_exprs), exception=False)
 
         return MultiPeriodResult(
             net_copies,
             objective=pyo.value(pm.obj),
-            success=not _failed,
+            success=True,
             datetime_index=datetime_index,
             backend_used=self._backend_name,
             solver_used=self._solver_name,
+            solver_status=str(status),
+            termination_condition=str(tc),
             user_objective=user_objective,
+            solver_stats=stats,
         )
 
 
@@ -924,6 +1087,7 @@ def run_multi_period(
     initial_state: dict | None = None,
     terminal_state: dict | None = None,
     formulation=None,
+    solver_options: dict | None = None,
 ) -> MultiPeriodResult:
     """Run a single-shot multi-period optimisation. Cross-period coupling goes
     through the ``inter_temporal_equations`` and ``inter_period_equations``
@@ -935,8 +1099,23 @@ def run_multi_period(
     A series that targets a solver ``Var`` attribute warns up front, the same
     way :func:`monee.simulation.run_timeseries` does: such a series only pins
     the Var through its bounds, in every period at once, which commonly makes
-    the single-shot solve infeasible. See the how-to/timeseries docs page."""
+    the single-shot solve infeasible. See the how-to/timeseries docs page.
+
+    ``solver_options`` (Pyomo back-end only, e.g. ``{"TimeLimit": 900}`` with
+    ``solver="gurobi"``) go to the solver as given, see
+    :class:`PyomoMultiPeriodSolver`; a limit stop with an incumbent returns it
+    with its gap in ``result.solver_stats``."""
     solver = resolve_multi_period_solver(solver, backend=backend)
+    extra = {}
+    if solver_options:
+        if not isinstance(solver, PyomoMultiPeriodSolver):
+            raise ValueError(
+                "solver_options apply to the Pyomo multi-period back-end only; "
+                f"this run resolved to {type(solver).__name__}. Pass a Pyomo "
+                "solver name such as solver='gurobi' or solver='scip', or "
+                "backend='pyomo'."
+            )
+        extra["solver_options"] = solver_options
 
     if timeseries_data is not None:
         timeseries_data.validate_bound(network, strict=False)
@@ -945,7 +1124,7 @@ def run_multi_period(
     _validate_state_keys(initial_state, network, "initial_state")
     _validate_state_keys(terminal_state, network, "terminal_state")
 
-    return solver.solve_multi_period(
+    result = solver.solve_multi_period(
         network,
         timeseries_data=timeseries_data,
         steps=steps,
@@ -955,7 +1134,18 @@ def run_multi_period(
         initial_state=initial_state,
         terminal_state=terminal_state,
         formulation=formulation,
+        **extra,
     )
+    if isinstance(result, MultiPeriodResult) and result.success:
+        result.period_warnings = [
+            relaxation_entries(net_t, result.solver_used)
+            for net_t in result._net_copies
+        ]
+        if result.warnings:
+            _emit_validation_summary(
+                len(result.warnings), f"relaxation x{len(result.warnings)}"
+            )
+    return result
 
 
 def _validate_mpc_window_sizes(execution_steps: int, horizon: int) -> None:

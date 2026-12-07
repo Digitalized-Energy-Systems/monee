@@ -49,6 +49,18 @@ _SUPPLY_ONLY = (None, 0.0)
 _CARRIERS = frozenset({"power", "gas", "heat"})
 _ENABLE_GAS = "pass gas_cost_default to dispatch it"
 _ENABLE_HEAT = "pass heat_cost_default to dispatch it"
+# A generator dispatches between 0 and its available output; an output of 0
+# (PV at night) locks it there by design, not by a forgotten bound.
+_AVAILABLE_P_MW = [
+    (
+        "p_mw",
+        AttributeParameter(
+            min=lambda _attr, val: min(val, 0),
+            max=lambda _attr, val: max(val, 0),
+            val=lambda _attr, val: val,
+        ),
+    )
+]
 
 _CP_CARRIERS = (
     (
@@ -120,6 +132,15 @@ def _hx_generates(model):
 
 def _is_hx_generator(model):
     return getattr(model, "_ed_heat_generator", False)
+
+
+def _switched_off(model):
+    """A coupler at a plain regulation of 0 has no range to dispatch. It stays
+    that plain 0: promoted to a Var fixed to [0, 0] it would hide from its
+    model that the unit is off, whose idle heat side then turns singular on
+    IPOPT (``Error_In_Step_Computation``)."""
+    regulation = getattr(model, "regulation", 1)
+    return is_plain_number(regulation) and regulation == 0
 
 
 def _cp_carriers(model):
@@ -274,7 +295,8 @@ def create_economic_dispatch_problem(
     ``regulation`` becomes a decision in [0, its current regulation] once all
     of its non-electric carriers are dispatched (CHP and gas-to-heat need gas
     and heat, power-to-heat needs heat, gas-to-power and power-to-gas need
-    gas). Couplers carry no price: fuel is paid where it enters the network.
+    gas); a coupler at regulation 0 stays switched off. Couplers carry no
+    price: fuel is paid where it enters the network.
 
     ``include_storages=True`` makes ElectricStorage (and GasStorage when gas
     is dispatched) controllable in run_multi_period / run_mpc; other solves
@@ -289,10 +311,13 @@ def create_economic_dispatch_problem(
     default, so their split is arbitrary; give either one its own cost."""
     gas_on = gas_cost_default is not None
     heat_on = heat_cost_default is not None
+    multi_carrier = gas_on or heat_on
     _validate(bounds_lp, heat_on, bounds_ext_heat_mw, bounds_t_k)
-    enabled = (
-        {"power"} | ({"gas"} if gas_on else set()) | ({"heat"} if heat_on else set())
-    )
+    enabled = {
+        carrier
+        for carrier, on in (("power", True), ("gas", gas_on), ("heat", heat_on))
+        if on
+    }
     ramps = _ramp_limits(ramp_limit, enabled)
 
     problem = OptimizationProblem(debug=debug)
@@ -303,7 +328,7 @@ def create_economic_dispatch_problem(
         problem,
         objectives,
         constraints,
-        optional=gas_on or heat_on,
+        optional=multi_carrier,
         gen_cost_default=gen_cost_default,
         ext_grid_cost_default=ext_grid_cost_default,
         ext_grid_bounds=ext_grid_bounds,
@@ -321,11 +346,11 @@ def create_economic_dispatch_problem(
             _SUPPLY_ONLY if bounds_ext_heat_mw is _UNSET else bounds_ext_heat_mw,
             _DEFAULT_BOUNDS_T_K if bounds_t_k is _UNSET else bounds_t_k,
         )
-    if dispatch_coupling_points and (gas_on or heat_on):
+    if dispatch_coupling_points and multi_carrier:
         _add_coupling_points(problem, frozenset(enabled), ext_grid_cost_default)
     if include_storages:
         problem.add_hook(_storage_hook(gas_on))
-    _add_ramps(constraints, ramps, optional=gas_on or heat_on)
+    _add_ramps(constraints, ramps, optional=multi_carrier)
     problem.add_hook(_ignored_costs_hook(gas_on, heat_on))
 
     problem.objectives = objectives
@@ -344,7 +369,7 @@ def _add_power(
     bounds_vm,
     max_loading,
 ):
-    problem.controllable_generators(["p_mw"], optional=optional)
+    problem.controllable_generators(_AVAILABLE_P_MW, optional=optional)
     include_ext_grid = ext_grid_cost_default is not None
     if include_ext_grid:
         problem.controllable_ext()
@@ -486,7 +511,12 @@ def _add_heat_objectives(objectives, heat_cost_default):
 def _add_coupling_points(problem, enabled, ext_grid_cost_default):
     def _dispatched(model, component):
         carriers = _cp_carriers(model)
-        return carriers is not None and carriers <= enabled and _live(component)
+        return (
+            carriers is not None
+            and carriers <= enabled
+            and _live(component)
+            and not _switched_off(model)
+        )
 
     problem.controllable(
         _CP_REGULATION,

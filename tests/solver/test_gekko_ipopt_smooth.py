@@ -46,15 +46,11 @@ def _apply_smooth(network, friction_model):
 
 def _simbench_mes():
     """Multi-energy network (power+gas+heat, CHP/P2G/P2H) from simbench LV-rural3."""
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
     from monee.network import generate_supply_return_mes_based_on_power_net
+    from tests.util import simbench_power_net
 
-    pp_net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(pp_net)
     return generate_supply_return_mes_based_on_power_net(
-        mn,
+        simbench_power_net("1-LV-rural3--1-no_sw"),
         coupling_density=0.2,
         centralized=False,
         couplings=("chp", "p2g", "p2h"),

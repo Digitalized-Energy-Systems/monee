@@ -56,6 +56,22 @@ def test_controllable_generators_selects_generating_hx_only():
     assert hx_load not in selected
 
 
+def test_a_zero_setpoint_lock_is_logged_once_per_type_and_attribute(caplog):
+    # GIVEN two generators at 0 MW (PV at night) promoted without bounds
+    from monee.problem import core
+
+    core._ZERO_LOCK_WARNED.clear()
+    models = [mm.PowerGenerator(p_mw=0.0, q_mvar=0.0) for _ in range(2)]
+
+    # WHEN
+    with caplog.at_level(logging.WARNING, logger="monee.problem.core"):
+        for model in models * 2:
+            OptimizationProblem._promote_to_var(model, "p_mw", 0.0, None)
+
+    # THEN
+    assert caplog.text.count("has value 0.0") == 1
+
+
 def test_bounds_requires_attributes():
     problem = OptimizationProblem()
     with pytest.raises(ValueError, match="non-empty list of attribute names"):
@@ -196,6 +212,79 @@ def test_bounds_on_a_non_var_attribute_warns(caplog):
         problem._apply(network)
 
     assert any("base_kv" in record.message for record in caplog.records)
+
+
+def _p2h_network():
+    net = mx.create_multi_energy_network()
+    bus = mx.create_bus(net)
+    mx.create_ext_power_grid(net, bus)
+    cold, hot = mx.create_water_junction(net), mx.create_water_junction(net)
+    mx.create_p2h(net, bus, cold, hot, heat_energy_mw=0.2, diameter_m=0.1, efficiency=3)
+    network = net.copy()
+    attach_formulations(network, None)
+    return network
+
+
+def _subcomponent_models(network, model_type):
+    return [
+        c.model
+        for c in network.all_components()
+        if isinstance(c.model, model_type) and not c.independent
+    ]
+
+
+def test_bounds_reach_the_regulation_controllable_cps_promotes():
+    network = _p2h_network()
+    problem = OptimizationProblem()
+    problem.controllable_cps(REGULATION_ATTR)
+    problem.bounds(
+        (0.0, 0.1),
+        lambda m, _g: isinstance(m, mm.PowerToHeatControlNode),
+        ["regulation"],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        problem._apply(network)
+
+    (node,) = _subcomponent_models(network, mm.PowerToHeatControlNode)
+    assert (node.regulation.min, node.regulation.max) == (0.0, 0.1)
+
+
+def test_bounds_leave_a_compounds_internal_vars_alone():
+    network = _p2h_network()
+    (sub_he,) = _subcomponent_models(network, mm.HeatExchanger)
+    before = (sub_he.q_mw.min, sub_he.q_mw.max)
+    problem = OptimizationProblem()
+    problem.bounds(
+        (0.0, 0.0),
+        lambda m, _g: isinstance(m, mm.HeatExchanger),
+        ["q_mw"],
+        optional=True,
+    )
+    problem._apply(network)
+
+    assert (sub_he.q_mw.min, sub_he.q_mw.max) == before
+
+
+def test_economic_dispatch_locks_an_idle_generator_without_warning(caplog, monkeypatch):
+    monkeypatch.setattr("monee.problem.core._ZERO_LOCK_WARNED", set())
+    net = mx.create_multi_energy_network()
+    bus = mx.create_bus(net)
+    mx.create_ext_power_grid(net, bus)
+    idle = mx.create_power_generator(net, bus, p_mw=0.0, q_mvar=0.0)
+    running = mx.create_power_generator(net, bus, p_mw=0.3, q_mvar=0.0)
+    network = net.copy()
+    attach_formulations(network, None)
+    available = network.child_by_id(running).model.p_mw
+
+    with caplog.at_level(logging.WARNING, logger="monee.problem.core"):
+        create_economic_dispatch_problem()._apply(network)
+
+    assert not [r for r in caplog.records if "inferred bounds" in r.message]
+    p_idle = network.child_by_id(idle).model.p_mw
+    p_running = network.child_by_id(running).model.p_mw
+    assert (p_idle.min, p_idle.max) == (0, 0)
+    assert (p_running.min, p_running.max) == (min(available, 0), max(available, 0))
 
 
 def test_misocp_bus_keeps_the_grid_voltage_floor():

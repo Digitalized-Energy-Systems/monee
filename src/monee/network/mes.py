@@ -1,6 +1,7 @@
 import math
 import random
 import warnings
+from types import SimpleNamespace
 
 import networkx as nx
 from geopy import distance
@@ -105,13 +106,20 @@ def _capacity_diameter(mass_flow_kgs, headroom, density_kg_per_m3, v_mps, floor_
     return max(d, floor_m)
 
 
-def _pressure_budget_diameter(
+def pressure_budget_diameter(
     mass_flow_kgs, length_m, dp_pa, density_kg_per_m3, roughness_m, floor_m
 ):
     """Smallest pipe diameter [m] whose Darcy drop over ``length_m`` at
-    ``mass_flow_kgs`` stays inside ``dp_pa``, floored at ``floor_m``.
+    ``mass_flow_kgs`` stays inside ``dp_pa``, floored at ``floor_m``; the
+    pressure criterion of the automatic diameter sizing
+    (``auto_diameter_pressure_budget_pu``).
 
-    Inverts :math:`\\Delta p = 8 f L m^2 / (\\rho \\pi^2 D^5)`.  The friction
+    The fully rough friction factor
+    (:func:`~monee.model.phys.core.hydraulics.friction_at_high_re`) is a lower
+    bound on the Colebrook factor, so in smooth or transitional flow the
+    actual drop is larger than ``dp_pa``.
+
+    Inverts :math:`\\Delta p = 8 f L m^2 / (\\rho \\pi^2 D^5)`. The friction
     factor depends on the diameter it is being solved for, so the fixed point is
     iterated; it converges in two to three passes because ``f`` moves by a few
     percent per decade of ``D``."""
@@ -630,6 +638,95 @@ def _add_gas_mesh_pipes(
         )
 
 
+def _gas_sink_kgs(power_net, tree, gas_load_share, min_load_kgs, gas_hhv_mj) -> dict:
+    """Per-bus gas sink demand [kg/s]. Computed up front (not inline at sink
+    creation) so capacity-based pipe sizing can sum it over each subtree."""
+    bus_sink_kgs = {}
+    for node in tree.nodes:
+        p_load_mw = _node_power_load_mw(power_net, node)
+        if p_load_mw > 0 and gas_load_share > 0:
+            bus_sink_kgs[node.id] = round(
+                max(min_load_kgs, p_load_mw * gas_load_share / gas_hhv_mj), 4
+            )
+    return bus_sink_kgs
+
+
+def _subtree_totals(graph, root, bus_sink_kgs):
+    """``(parent, subtree_kgs, subtree_consumers)``: each bus's tree parent, and
+    the sink flow and number of demand junctions in the subtree it roots."""
+    parent, order = _bfs_parents_and_order(graph, root)
+    subtree_kgs = {nid: bus_sink_kgs.get(nid, 0.0) for nid in parent}
+    subtree_consumers = {nid: (1 if nid in bus_sink_kgs else 0) for nid in parent}
+    for c in order:
+        if parent.get(c) is not None:
+            subtree_kgs[parent[c]] += subtree_kgs[c]
+            subtree_consumers[parent[c]] += subtree_consumers[c]
+    return parent, subtree_kgs, subtree_consumers
+
+
+def _gas_diameter_rule(
+    gas_grid,
+    diameter_tiers,
+    auto_diameter,
+    design_v_mps,
+    headroom,
+    min_diameter_m,
+    default_diameter_m,
+):
+    """``diameter(n_consumers, kgs)`` of a tree pipe feeding a subtree with that
+    many demand junctions and that sink flow."""
+    if diameter_tiers:
+        # Descending threshold order so the first match is the widest tier.
+        tiers = sorted(diameter_tiers, key=lambda t: t[0], reverse=True)
+        return lambda n_consumers, _kgs: _tier_diameter(tiers, n_consumers)
+    if auto_diameter:
+        design_v = (
+            design_v_mps
+            if design_v_mps is not None
+            else getattr(gas_grid, "v_max_mps", 20.0)
+        )
+        gas_density = reference_gas_density(gas_grid)
+        return lambda _n, kgs: _capacity_diameter(
+            kgs, headroom, gas_density, design_v, min_diameter_m
+        )
+    return lambda _n, _kgs: default_diameter_m
+
+
+def _tier_diameter(tiers, n_consumers):
+    for thresh, dia in tiers:
+        if n_consumers >= thresh:
+            return dia
+    return tiers[-1][1]
+
+
+def _add_gas_sinks_and_sources(
+    target_net,
+    power_net,
+    tree,
+    junction_of,
+    bus_sink_kgs,
+    gas_gen_share,
+    min_source_kgs,
+    gas_hhv_mj,
+):
+    for node in tree.nodes:
+        if node.id in bus_sink_kgs:
+            mx.create_sink(
+                target_net,
+                junction_of[node.id],
+                mass_flow_kgs=bus_sink_kgs[node.id],
+            )
+
+        p_gen_mw = _node_power_gen_mw(power_net, node)
+        if p_gen_mw > 0 and gas_gen_share > 0:
+            mass_flow_kgs = max(min_source_kgs, p_gen_mw * gas_gen_share / gas_hhv_mj)
+            mx.create_source(
+                target_net,
+                node_id=junction_of[node.id],
+                mass_flow_kgs=round(mass_flow_kgs, 4),
+            )
+
+
 def create_gas_tree_net_for_power(
     power_net: mm.Network,  # NOSONAR
     target_net: mm.Network,
@@ -713,15 +810,9 @@ def create_gas_tree_net_for_power(
             target_net, position=node.position, grid=gas_grid
         )
 
-    # Per-bus gas sink demand [kg/s]. Computed up front (not inline at sink
-    # creation) so capacity-based pipe sizing can sum it over each subtree.
-    bus_sink_kgs: dict = {}
-    for node in power_net_as_st.nodes:
-        p_load_mw = _node_power_load_mw(power_net, node)
-        if p_load_mw > 0 and gas_load_share > 0:
-            bus_sink_kgs[node.id] = round(
-                max(min_load_kgs, p_load_mw * gas_load_share / gas_hhv_mj), 4
-            )
+    bus_sink_kgs = _gas_sink_kgs(
+        power_net, power_net_as_st, gas_load_share, min_load_kgs, gas_hhv_mj
+    )
 
     # Capacity-based diameter: size every tree pipe for its cumulative downstream
     # sink demand at the gas design velocity, so the Weymouth drop (~ L*f*m^2/D^5)
@@ -731,48 +822,26 @@ def create_gas_tree_net_for_power(
     subtree_kgs: dict = {}
     subtree_consumers: dict = {}
     if auto_diameter or diameter_tiers:
-        parent, order = _bfs_parents_and_order(power_net_as_st.graph, slack_node)
-        subtree_kgs = {nid: bus_sink_kgs.get(nid, 0.0) for nid in parent}
-        subtree_consumers = {nid: (1 if nid in bus_sink_kgs else 0) for nid in parent}
-        for c in order:
-            if parent.get(c) is not None:
-                subtree_kgs[parent[c]] += subtree_kgs[c]
-                subtree_consumers[parent[c]] += subtree_consumers[c]
-
-    if diameter_tiers:
-        # Descending threshold order so the first match is the widest tier.
-        _tiers = sorted(diameter_tiers, key=lambda t: t[0], reverse=True)
-
-        def _tier_diameter(n_consumers):
-            for thresh, dia in _tiers:
-                if n_consumers >= thresh:
-                    return dia
-            return _tiers[-1][1]
-
-    if auto_diameter:
-        design_v = (
-            auto_diameter_v_mps
-            if auto_diameter_v_mps is not None
-            else getattr(gas_grid, "v_max_mps", 20.0)
+        parent, subtree_kgs, subtree_consumers = _subtree_totals(
+            power_net_as_st.graph, slack_node, bus_sink_kgs
         )
-        gas_density = reference_gas_density(gas_grid)
+    pipe_diameter = _gas_diameter_rule(
+        gas_grid,
+        diameter_tiers,
+        auto_diameter,
+        auto_diameter_v_mps,
+        auto_diameter_headroom,
+        auto_min_diameter_m,
+        default_diameter_m,
+    )
 
     for branch in power_net_as_st.branches:
         from_id = bus_index_to_junction_index[branch.from_node_id]
         to_id = bus_index_to_junction_index[branch.to_node_id]
         downstream_node = _downstream_node(parent, branch)
-        if diameter_tiers:
-            diameter_m = _tier_diameter(subtree_consumers[downstream_node])
-        elif auto_diameter:
-            diameter_m = _capacity_diameter(
-                subtree_kgs[downstream_node],
-                auto_diameter_headroom,
-                gas_density,
-                design_v,
-                auto_min_diameter_m,
-            )
-        else:
-            diameter_m = default_diameter_m
+        diameter_m = pipe_diameter(
+            subtree_consumers.get(downstream_node), subtree_kgs.get(downstream_node)
+        )
         mx.create_gas_pipe(
             target_net,
             from_node_id=from_id,
@@ -791,22 +860,16 @@ def create_gas_tree_net_for_power(
             grid=gas_grid,
         )
 
-    for node in power_net_as_st.nodes:
-        if node.id in bus_sink_kgs:
-            mx.create_sink(
-                target_net,
-                bus_index_to_junction_index[node.id],
-                mass_flow_kgs=bus_sink_kgs[node.id],
-            )
-
-        p_gen_mw = _node_power_gen_mw(power_net, node)
-        if p_gen_mw > 0 and gas_gen_share > 0:
-            mass_flow_kgs = max(min_source_kgs, p_gen_mw * gas_gen_share / gas_hhv_mj)
-            mx.create_source(
-                target_net,
-                node_id=bus_index_to_junction_index[node.id],
-                mass_flow_kgs=round(mass_flow_kgs, 4),
-            )
+    _add_gas_sinks_and_sources(
+        target_net,
+        power_net,
+        power_net_as_st,
+        bus_index_to_junction_index,
+        bus_sink_kgs,
+        gas_gen_share,
+        min_source_kgs,
+        gas_hhv_mj,
+    )
 
     if extra_mesh_pipes > 0:
         _add_gas_mesh_pipes(
@@ -829,6 +892,444 @@ def create_gas_tree_net_for_power(
         name="Grid Connection Gas",
     )
     return bus_index_to_junction_index
+
+
+def _scaled_heat_mw(power_mw, share, min_mw):
+    """The heat capacity a bus of *power_mw* gets, or ``None`` for none."""
+    if power_mw > 0 and share > 0:
+        return max(min_mw, power_mw * share)
+    return None
+
+
+class _HeatNetBuilder:
+    """The phases of :func:`create_heat_supply_return_net_for_power`, whose
+    parameters are the attributes of ``o``. ``build`` runs them in a fixed
+    order, which fixes the component ids."""
+
+    def __init__(self, o):
+        self.o = o
+        self.power_net = o.power_net
+        self.target_net = o.target_net
+
+    def build(self):
+        o = self.o
+        self._create_grid()
+        self._layout()
+        self._create_supply_tree()
+        self._create_consumers()
+        self.subtree: dict = {}
+        self.subtree_injection: dict = {}
+        # The per-pipe cumulative downstream demand feeds both the McCormick-DHS
+        # envelopes (node-based mode) and capacity-based pipe sizing
+        # (auto_diameter), so compute it whenever either is requested.
+        if o.node_based_heat_loads or o.auto_diameter:
+            self._design_flows()
+        if o.node_based_heat_loads and o.node_heat_gen_share > 0:
+            self._create_node_heat_generators()
+        self._size()
+        self._create_plant()
+        if o.node_based_heat_loads:
+            self._set_design_flows()
+        if o.auto_diameter:
+            self._size_supply_pipes()
+        else:
+            _warn_if_trunk_undersized(
+                self.total_load_q * 1e6 / (4180.0 * 30.0),
+                o.default_diameter_m,
+                self.heat_grid,
+                self.auto_v,
+            )
+        return self.junction_of, self.return_junction
+
+    def _create_grid(self):
+        o = self.o
+        heat_grid = mm.create_water_grid(
+            "water", t_ref_k=REF_TEMP, pressure_ref_pa=REF_PA
+        )
+        if o.node_based_heat_loads:
+            # Tighten McCormick-DHS envelopes
+            heat_grid.t_pu_min_env = 0.75
+            heat_grid.t_pu_max_env = 1.15
+            heat_grid.v_max_mps = 2.0
+        self.target_net.set_default_grid("water", heat_grid)
+        self.heat_grid = heat_grid
+        self.auto_v = (
+            o.auto_diameter_v_mps
+            if o.auto_diameter_v_mps is not None
+            else heat_grid.v_max_mps
+        )
+        self.auto_floor_m = (
+            o.auto_min_diameter_m
+            if o.auto_min_diameter_m is not None
+            else o.default_diameter_m
+        )
+
+    def _layout(self):
+        o = self.o
+        # Orient supply pipes outward from the slack via BFS so every supply
+        # junction has an incoming pipe (McCormick-DHS pins direction).
+        self.slack_root = (
+            o.slack_node_id
+            if o.slack_node_id is not None
+            else self.power_net.first_node()
+        )
+        self.tree = _make_backbone(
+            self.power_net, self.slack_root, o.backbone_method, o.backbone_weight
+        )
+        self.bfs_edges = list(
+            nx.bfs_edges(nx.Graph(self.tree.graph), source=self.slack_root)
+        )
+        if o.node_based_heat_loads:
+            self.keep_nodes = self._consumer_paths()
+        else:
+            self.keep_nodes = {n.id for n in self.tree.nodes}
+
+    def _consumer_paths(self):
+        """The buses on the supply paths from the slack to every consumer."""
+        consumer_buses = {
+            node.id
+            for node in self.tree.nodes
+            if _node_power_load_mw(self.power_net, node) > 0
+            and self.o.heat_load_share > 0
+        }
+        parent = {self.slack_root: None}
+        for p, c in self.bfs_edges:
+            parent[c] = p
+        keep_nodes = {self.slack_root}
+        for cb in consumer_buses:
+            n = cb
+            while n is not None and n not in keep_nodes:
+                keep_nodes.add(n)
+                n = parent.get(n)
+        return keep_nodes
+
+    def _create_supply_tree(self):
+        o, net = self.o, self.target_net
+        self.junction_of = {}
+        for node in self.tree.nodes:
+            if node.id in self.keep_nodes:
+                self.junction_of[node.id] = mx.create_junction(
+                    net, position=node.position, grid=self.heat_grid
+                )
+        self.return_junction = mx.create_junction(
+            net, position=None, grid=self.heat_grid, name="dhs_return"
+        )
+        branch_lookup = {}
+        for branch in self.tree.branches:
+            branch_lookup[(branch.from_node_id, branch.to_node_id)] = branch
+            branch_lookup[(branch.to_node_id, branch.from_node_id)] = branch
+        # Cache the (from, to) supply-tree edges and the resulting WaterPipe ids
+        # so each pipe can be decorated with a tighter ``m_U_design`` once
+        # consumer demands are known.
+        self.supply_pipe_for_edge = {}
+        for p, c in self.bfs_edges:
+            if p not in self.keep_nodes or c not in self.keep_nodes:
+                continue
+            from_id = self.junction_of[p]
+            to_id = self.junction_of[c]
+            self.supply_pipe_for_edge[(p, c)] = mx.create_water_pipe(
+                net,
+                from_node_id=from_id,
+                to_node_id=to_id,
+                diameter_m=o.default_diameter_m,
+                length_m=_floor_length(
+                    get_length(
+                        net,
+                        branch_lookup[(p, c)],
+                        from_id,
+                        to_id,
+                        default_length=o.default_length,
+                    )
+                    * o.length_scale
+                ),
+                temperature_ext_k=296.15,
+                roughness_m=0.001,
+                grid=self.heat_grid,
+            )
+
+    def _heat_specs(self):
+        """``(load_specs, gen_specs)``: ``(supply junction, heat MW)`` of each
+        consumer bus and, without node-based loads, each generator bus."""
+        o = self.o
+        load_specs, gen_specs = [], []
+        for node in self.tree.nodes:
+            if node.id not in self.junction_of:
+                continue
+            supply_id = self.junction_of[node.id]
+            load_mw = _scaled_heat_mw(
+                _node_power_load_mw(self.power_net, node),
+                o.heat_load_share,
+                o.min_load_mw,
+            )
+            if load_mw is not None:
+                load_specs.append((supply_id, load_mw))
+            if not o.node_based_heat_loads:
+                gen_mw = _scaled_heat_mw(
+                    _node_power_gen_mw(self.power_net, node),
+                    o.heat_gen_share,
+                    o.min_gen_mw,
+                )
+                if gen_mw is not None:
+                    gen_specs.append((supply_id, gen_mw))
+        return load_specs, gen_specs
+
+    def _create_consumers(self):
+        o, net = self.o, self.target_net
+        self.load_specs, self.gen_specs = self._heat_specs()
+        self.total_load_q = sum(q for _, q in self.load_specs)
+        total_gen_q_raw = sum(q for _, q in self.gen_specs)
+        self.gen_scale = 1.0
+        if (
+            o.balance_gen_to_load
+            and total_gen_q_raw > 0
+            and self.total_load_q > total_gen_q_raw
+        ):
+            self.gen_scale = self.total_load_q / total_gen_q_raw
+
+        # Create the HX-Loads (or node-based HeatLoad children).
+        for supply_id, heat_mw in self.load_specs:
+            if o.node_based_heat_loads:
+                mx.create_heat_load(net, supply_id, q_mw=heat_mw)
+                # Design flow same as the LinearHX would compute internally:
+                # m = q / (c * dT) with c = 4180 J/(kg*K), dT = 30 K default.
+                m_design = heat_mw * 1e6 / (4180.0 * 30.0)
+                mx.create_water_sink(net, supply_id, mass_flow_kgs=round(m_design, 6))
+            else:
+                mx.create_heat_exchanger(
+                    net,
+                    from_node_id=supply_id,
+                    to_node_id=self.return_junction,
+                    q_mw=heat_mw,
+                )
+        # Empty in node-based mode.
+        for supply_id, heat_mw_raw in self.gen_specs:
+            heat_mw = heat_mw_raw * self.gen_scale
+            mx.create_heat_exchanger(
+                net,
+                from_node_id=self.return_junction,
+                to_node_id=supply_id,
+                q_mw=-heat_mw,
+            )
+
+    def _design_flows(self):
+        # HX-Gen branches push their own design flow back up the tree, so pipe
+        # sizing takes the larger of the two.
+        bus_demand_kgs: dict = {}
+        bus_injection_kgs: dict = {}
+        for supply_id, heat_mw in self.load_specs:
+            m_design = heat_mw * 1e6 / (4180.0 * 30.0)
+            bus_demand_kgs[supply_id] = bus_demand_kgs.get(supply_id, 0.0) + m_design
+        for supply_id, heat_mw_raw in self.gen_specs:
+            m_design = heat_mw_raw * self.gen_scale * 1e6 / (4180.0 * 30.0)
+            bus_injection_kgs[supply_id] = (
+                bus_injection_kgs.get(supply_id, 0.0) + m_design
+            )
+        children_of: dict = {}
+        for p, c in self.bfs_edges:
+            if p in self.keep_nodes and c in self.keep_nodes:
+                children_of.setdefault(p, []).append(c)
+        self.subtree = self._accumulate(children_of, bus_demand_kgs)
+        self.subtree_injection = self._accumulate(children_of, bus_injection_kgs)
+
+    def _accumulate(self, children_of, own_kgs):
+        """Per bus: *own_kgs* at its supply junction plus that of every bus
+        below it."""
+        totals = {}
+        stack = [(self.slack_root, False)]
+        while stack:
+            bus, visited = stack.pop()
+            if visited:
+                total = own_kgs.get(self.junction_of[bus], 0.0)
+                for child_bus in children_of.get(bus, []):
+                    total += totals[child_bus]
+                totals[bus] = total
+            else:
+                stack.append((bus, True))
+                stack.extend(
+                    (child_bus, False) for child_bus in children_of.get(bus, [])
+                )
+        return totals
+
+    def _create_node_heat_generators(self):
+        o = self.o
+        for node in self.tree.nodes:
+            if node.id not in self.junction_of:
+                continue
+            p_gen_mw = _node_power_gen_mw(self.power_net, node)
+            if p_gen_mw <= 0:
+                continue
+            heat_mw = max(o.min_gen_mw, p_gen_mw * o.node_heat_gen_share)
+            m_downstream = self.subtree.get(node.id, 0.0)
+            q_cap_mw = 4180.0 * m_downstream * 30.0 / 1e6
+            if q_cap_mw <= 0:
+                # No downstream consumers - no heat can be transported.
+                continue
+            mx.create_heat_generator(
+                self.target_net,
+                node_id=self.junction_of[node.id],
+                q_mw=round(min(heat_mw, q_cap_mw), 6),
+            )
+
+    def _design_kgs(self, bus):
+        return max(self.subtree.get(bus, 0.0), self.subtree_injection.get(bus, 0.0))
+
+    def _size(self):
+        o = self.o
+        self.dp_gradient_pa_per_m = 0.0
+        if o.auto_diameter and o.auto_diameter_pressure_budget_pu:
+            self.dp_gradient_pa_per_m = self._dp_gradient_pa_per_m()
+        # The grid-level per-branch cap must at least admit the slack trunk's design
+        # flow, or the sized diameters are moot: the bound is min(cap, velocity cap).
+        trunk_design_kgs = (
+            self._design_kgs(self.slack_root)
+            if self.subtree
+            else self.total_load_q * 1e6 / (4180.0 * 30.0)
+        )
+        self.heat_grid.max_mass_flow_kgs = max(
+            self.heat_grid.max_mass_flow_kgs,
+            o.auto_diameter_headroom * trunk_design_kgs,
+        )
+
+    def _dp_gradient_pa_per_m(self):
+        # Spreading the pressure budget over the worst slack-to-leaf path by length
+        # makes every path stay inside the budget: the per-pipe allowances along any
+        # path sum to at most gradient * worst_path_m.
+        parent_bus = {self.slack_root: None}
+        for p, c in self.bfs_edges:
+            parent_bus[c] = p
+        worst_path_m = max(
+            (self._supply_path_length_m(parent_bus, bus) for bus in self.junction_of),
+            default=0.0,
+        )
+        if worst_path_m <= 0:
+            return 0.0
+        return (
+            self.o.auto_diameter_pressure_budget_pu
+            * self.heat_grid.pressure_ref_pa
+            / worst_path_m
+        )
+
+    def _supply_path_length_m(self, parent_bus, bus):
+        total = 0.0
+        node_id = bus
+        while parent_bus.get(node_id) is not None:
+            pipe_id = self.supply_pipe_for_edge.get((parent_bus[node_id], node_id))
+            if pipe_id is None:
+                break
+            total += float(self.target_net.branch_by_id(pipe_id).model.length_m)
+            node_id = parent_bus[node_id]
+        return total
+
+    def _sized_diameter(self, mass_flow_kgs, length_m):
+        o = self.o
+        d = _capacity_diameter(
+            mass_flow_kgs,
+            o.auto_diameter_headroom,
+            self.heat_grid.fluid_density_kg_per_m3,
+            self.auto_v,
+            self.auto_floor_m,
+        )
+        if self.dp_gradient_pa_per_m <= 0:
+            return d
+        return max(
+            d,
+            pressure_budget_diameter(
+                mass_flow_kgs * o.auto_diameter_headroom,
+                length_m,
+                self.dp_gradient_pa_per_m * length_m,
+                self.heat_grid.fluid_density_kg_per_m3,
+                PIPE_ROUGHNESS_M,
+                self.auto_floor_m,
+            ),
+        )
+
+    def _create_plant(self):
+        o, net = self.o, self.target_net
+        slack_supply_junction = self.junction_of[self.slack_root]
+        if o.heat_plant_mode not in ("two_port", "closing_pipe", "screening"):
+            raise ValueError(
+                f"Unknown heat_plant_mode {o.heat_plant_mode!r}; expected one of "
+                f"'two_port', 'closing_pipe', 'screening'."
+            )
+        # Hot port (supply slack): pins T = supply_slack_t_k, p = 1.0 at the
+        # slack junction.  Always present.
+        mx.create_ext_hydr_grid(
+            net,
+            node_id=slack_supply_junction,
+            t_k=o.supply_slack_t_k,
+            grid_key=mm.WATER_KEY,
+            name="Grid Connection Heat Supply",
+        )
+        if o.heat_plant_mode == "two_port":
+            mx.create_ext_hydr_grid(
+                net,
+                node_id=self.return_junction,
+                t_k=o.return_t_k,
+                pressure_pu=o.return_pressure_pu,
+                pin_temperature=o.return_pin_temperature,
+                grid_key=mm.WATER_KEY,
+                name="Grid Connection Heat Return",
+            )
+        else:
+            self._create_closing_pipe(slack_supply_junction)
+
+    def _create_closing_pipe(self, slack_supply_junction):
+        o, net = self.o, self.target_net
+        closing_length_m = _floor_length(
+            o.return_length_m
+            if o.return_length_m is not None
+            else o.default_length * o.length_scale
+        )
+        if o.return_diameter_m is not None:
+            closing_diameter_m = o.return_diameter_m
+        elif o.auto_diameter:
+            # The closing pipe returns the whole network's flow to the slack.
+            closing_diameter_m = self._sized_diameter(
+                self._design_kgs(self.slack_root), closing_length_m
+            )
+        else:
+            closing_diameter_m = o.default_diameter_m * 1.5
+        mx.create_water_pipe(
+            net,
+            from_node_id=self.return_junction,
+            to_node_id=slack_supply_junction,
+            diameter_m=closing_diameter_m,
+            length_m=closing_length_m,
+            temperature_ext_k=296.15,
+            roughness_m=0.001,
+            grid=self.heat_grid,
+        )
+        if (
+            not o.node_based_heat_loads
+            and o.heat_plant_mode == "screening"
+            and self.load_specs
+        ):
+            sink_capacity = self.total_load_q * 1e6 / (4180.0 * 30.0) * 5.0
+            mx.create_water_sink(
+                net,
+                node_id=self.return_junction,
+                mass_flow_kgs=round(sink_capacity, 6),
+                name="Grid Connection Heat Return Sink",
+            )
+
+    def _set_design_flows(self):
+        safety = 5.0
+        for (_, c), pipe_id in self.supply_pipe_for_edge.items():
+            m_design = self.subtree.get(c, 0.0)
+            if m_design > 0:
+                pipe = self.target_net.branch_by_id(pipe_id)
+                pipe.model.m_U_design = m_design * safety
+                pipe.model.mass_flow_nominal_kgs = m_design
+
+    def _size_supply_pipes(self):
+        # Widen each supply pipe to carry its cumulative downstream demand at
+        # the design velocity_mps and inside its share of the pressure budget;
+        # trunk pipes near the slack end up widest.
+        for (_, c), pipe_id in self.supply_pipe_for_edge.items():
+            pipe = self.target_net.branch_by_id(pipe_id)
+            pipe.model.diameter_m = self._sized_diameter(
+                self._design_kgs(c), float(pipe.model.length_m)
+            )
 
 
 def create_heat_supply_return_net_for_power(
@@ -905,371 +1406,7 @@ def create_heat_supply_return_net_for_power(
 
     Returns ``({power_node_id -> supply_junction_id}, return_junction_id)``.
     """
-    heat_grid = mm.create_water_grid("water", t_ref_k=REF_TEMP, pressure_ref_pa=REF_PA)
-    if node_based_heat_loads:
-        # Tighten McCormick-DHS envelopes
-        heat_grid.t_pu_min_env = 0.75
-        heat_grid.t_pu_max_env = 1.15
-        heat_grid.v_max_mps = 2.0
-    target_net.set_default_grid("water", heat_grid)
-
-    auto_v = (
-        auto_diameter_v_mps if auto_diameter_v_mps is not None else heat_grid.v_max_mps
-    )
-    auto_floor_m = (
-        auto_min_diameter_m if auto_min_diameter_m is not None else default_diameter_m
-    )
-
-    def _auto_diameter(mass_flow_kgs):
-        return _capacity_diameter(
-            mass_flow_kgs,
-            auto_diameter_headroom,
-            heat_grid.fluid_density_kg_per_m3,
-            auto_v,
-            auto_floor_m,
-        )
-
-    # Orient supply pipes outward from the slack via BFS so every supply
-    # junction has an incoming pipe (McCormick-DHS pins direction).
-    slack_root = slack_node_id if slack_node_id is not None else power_net.first_node()
-    power_net_as_st = _make_backbone(
-        power_net, slack_root, backbone_method, backbone_weight
-    )
-    undirected = nx.Graph(power_net_as_st.graph)
-    branch_lookup = {}
-    for branch in power_net_as_st.branches:
-        branch_lookup[(branch.from_node_id, branch.to_node_id)] = branch
-        branch_lookup[(branch.to_node_id, branch.from_node_id)] = branch
-
-    bfs_edges = list(nx.bfs_edges(undirected, source=slack_root))
-
-    if node_based_heat_loads:
-        consumer_buses = {
-            node.id
-            for node in power_net_as_st.nodes
-            if _node_power_load_mw(power_net, node) > 0 and heat_load_share > 0
-        }
-        parent = {slack_root: None}
-        for p, c in bfs_edges:
-            parent[c] = p
-        keep_nodes = {slack_root}
-        for cb in consumer_buses:
-            n = cb
-            while n is not None and n not in keep_nodes:
-                keep_nodes.add(n)
-                n = parent.get(n)
-    else:
-        keep_nodes = {n.id for n in power_net_as_st.nodes}
-
-    bus_index_to_supply_junction = {}
-    for node in power_net_as_st.nodes:
-        if node.id not in keep_nodes:
-            continue
-        bus_index_to_supply_junction[node.id] = mx.create_junction(
-            target_net, position=node.position, grid=heat_grid
-        )
-
-    return_junction = mx.create_junction(
-        target_net, position=None, grid=heat_grid, name="dhs_return"
-    )
-
-    # Cache the (from, to) supply-tree edges and the resulting WaterPipe ids
-    # so we can decorate each pipe with a tighter ``m_U_design`` later in the
-    # function once consumer demands are known.
-    supply_pipe_for_edge = {}
-    for p, c in bfs_edges:
-        if p not in keep_nodes or c not in keep_nodes:
-            continue
-        branch = branch_lookup[(p, c)]
-        from_id = bus_index_to_supply_junction[p]
-        to_id = bus_index_to_supply_junction[c]
-        pipe_id = mx.create_water_pipe(
-            target_net,
-            from_node_id=from_id,
-            to_node_id=to_id,
-            diameter_m=default_diameter_m,
-            length_m=_floor_length(
-                get_length(
-                    target_net,
-                    branch,
-                    from_id,
-                    to_id,
-                    default_length=default_length,
-                )
-                * length_scale
-            ),
-            temperature_ext_k=296.15,
-            roughness_m=0.001,
-            grid=heat_grid,
-        )
-        supply_pipe_for_edge[(p, c)] = pipe_id
-
-    load_specs = []  # list of (supply_id, heat_mw)
-    gen_specs = []  # list of (supply_id, heat_mw_raw)
-    for node in power_net_as_st.nodes:
-        if node.id not in bus_index_to_supply_junction:
-            continue
-        supply_id = bus_index_to_supply_junction[node.id]
-
-        p_load_mw = _node_power_load_mw(power_net, node)
-        if p_load_mw > 0 and heat_load_share > 0:
-            load_specs.append(
-                (supply_id, max(min_load_mw, p_load_mw * heat_load_share))
-            )
-
-        if not node_based_heat_loads:
-            p_gen_mw = _node_power_gen_mw(power_net, node)
-            if p_gen_mw > 0 and heat_gen_share > 0:
-                gen_specs.append(
-                    (supply_id, max(min_gen_mw, p_gen_mw * heat_gen_share))
-                )
-
-    total_load_q = sum(q for _, q in load_specs)
-    total_gen_q_raw = sum(q for _, q in gen_specs)
-    if balance_gen_to_load and total_gen_q_raw > 0 and total_load_q > total_gen_q_raw:
-        gen_scale = total_load_q / total_gen_q_raw
-    else:
-        gen_scale = 1.0
-
-    # Create the HX-Loads (or node-based HeatLoad children).
-    for supply_id, heat_mw in load_specs:
-        if node_based_heat_loads:
-            mx.create_heat_load(target_net, supply_id, q_mw=heat_mw)
-            # Design flow same as the LinearHX would compute internally:
-            # m = q / (c * dT) with c = 4180 J/(kg*K), dT = 30 K default.
-            m_design = heat_mw * 1e6 / (4180.0 * 30.0)
-            mx.create_water_sink(
-                target_net, supply_id, mass_flow_kgs=round(m_design, 6)
-            )
-        else:
-            mx.create_heat_exchanger(
-                target_net,
-                from_node_id=supply_id,
-                to_node_id=return_junction,
-                q_mw=heat_mw,
-            )
-
-    if not node_based_heat_loads:
-        for supply_id, heat_mw_raw in gen_specs:
-            heat_mw = heat_mw_raw * gen_scale
-            mx.create_heat_exchanger(
-                target_net,
-                from_node_id=return_junction,
-                to_node_id=supply_id,
-                q_mw=-heat_mw,
-            )
-
-    bus_demand_kgs: dict[int, float] = {}
-    bus_injection_kgs: dict[int, float] = {}
-    subtree: dict = {}
-    subtree_injection: dict = {}
-    # The per-pipe cumulative downstream demand feeds both the McCormick-DHS
-    # envelopes (node-based mode) and capacity-based pipe sizing (auto_diameter),
-    # so compute it whenever either is requested. HX-Gen branches push their own
-    # design flow back up the tree, so pipe sizing takes the larger of the two.
-    if node_based_heat_loads or auto_diameter:
-        for supply_id, heat_mw in load_specs:
-            m_design = heat_mw * 1e6 / (4180.0 * 30.0)
-            bus_demand_kgs[supply_id] = bus_demand_kgs.get(supply_id, 0.0) + m_design
-        for supply_id, heat_mw_raw in gen_specs:
-            m_design = heat_mw_raw * gen_scale * 1e6 / (4180.0 * 30.0)
-            bus_injection_kgs[supply_id] = (
-                bus_injection_kgs.get(supply_id, 0.0) + m_design
-            )
-
-        children_of: dict = {}
-        for p, c in bfs_edges:
-            if p in keep_nodes and c in keep_nodes:
-                children_of.setdefault(p, []).append(c)
-
-        stack = [(slack_root, False)]
-        while stack:
-            bus, visited = stack.pop()
-            if visited:
-                supply_id = bus_index_to_supply_junction[bus]
-                total = bus_demand_kgs.get(supply_id, 0.0)
-                injected = bus_injection_kgs.get(supply_id, 0.0)
-                for child_bus in children_of.get(bus, []):
-                    total += subtree[child_bus]
-                    injected += subtree_injection[child_bus]
-                subtree[bus] = total
-                subtree_injection[bus] = injected
-            else:
-                stack.append((bus, True))
-                for child_bus in children_of.get(bus, []):
-                    stack.append((child_bus, False))
-
-    if node_based_heat_loads and node_heat_gen_share > 0:
-        for node in power_net_as_st.nodes:
-            if node.id not in bus_index_to_supply_junction:
-                continue
-            p_gen_mw = _node_power_gen_mw(power_net, node)
-            if p_gen_mw <= 0:
-                continue
-            heat_mw = max(min_gen_mw, p_gen_mw * node_heat_gen_share)
-            m_downstream = subtree.get(node.id, 0.0)
-            q_cap_mw = 4180.0 * m_downstream * 30.0 / 1e6
-            if q_cap_mw > 0:
-                heat_mw = min(heat_mw, q_cap_mw)
-            elif q_cap_mw == 0:
-                # No downstream consumers - no heat can be transported.
-                continue
-            mx.create_heat_generator(
-                target_net,
-                node_id=bus_index_to_supply_junction[node.id],
-                q_mw=round(heat_mw, 6),
-            )
-
-    def _pipe_design_kgs(bus):
-        return max(subtree.get(bus, 0.0), subtree_injection.get(bus, 0.0))
-
-    parent_bus = {slack_root: None}
-    for p, c in bfs_edges:
-        parent_bus[c] = p
-
-    def _supply_path_length_m(bus):
-        total = 0.0
-        node_id = bus
-        while parent_bus.get(node_id) is not None:
-            pipe_id = supply_pipe_for_edge.get((parent_bus[node_id], node_id))
-            if pipe_id is None:
-                break
-            total += float(target_net.branch_by_id(pipe_id).model.length_m)
-            node_id = parent_bus[node_id]
-        return total
-
-    # Spreading the pressure budget over the worst slack-to-leaf path by length
-    # makes every path stay inside the budget: the per-pipe allowances along any
-    # path sum to at most gradient * worst_path_m.
-    if auto_diameter and auto_diameter_pressure_budget_pu:
-        worst_path_m = max(
-            (_supply_path_length_m(bus) for bus in bus_index_to_supply_junction),
-            default=0.0,
-        )
-        dp_gradient_pa_per_m = (
-            auto_diameter_pressure_budget_pu * heat_grid.pressure_ref_pa / worst_path_m
-            if worst_path_m > 0
-            else 0.0
-        )
-    else:
-        dp_gradient_pa_per_m = 0.0
-
-    def _sized_diameter(mass_flow_kgs, length_m):
-        d = _auto_diameter(mass_flow_kgs)
-        if dp_gradient_pa_per_m <= 0:
-            return d
-        return max(
-            d,
-            _pressure_budget_diameter(
-                mass_flow_kgs * auto_diameter_headroom,
-                length_m,
-                dp_gradient_pa_per_m * length_m,
-                heat_grid.fluid_density_kg_per_m3,
-                PIPE_ROUGHNESS_M,
-                auto_floor_m,
-            ),
-        )
-
-    # The grid-level per-branch cap must at least admit the slack trunk's design
-    # flow, or the sized diameters are moot: the bound is min(cap, velocity cap).
-    trunk_design_kgs = (
-        _pipe_design_kgs(slack_root)
-        if subtree
-        else total_load_q * 1e6 / (4180.0 * 30.0)
-    )
-    heat_grid.max_mass_flow_kgs = max(
-        heat_grid.max_mass_flow_kgs, auto_diameter_headroom * trunk_design_kgs
-    )
-
-    slack_supply_junction = bus_index_to_supply_junction[slack_root]
-
-    if heat_plant_mode not in ("two_port", "closing_pipe", "screening"):
-        raise ValueError(
-            f"Unknown heat_plant_mode {heat_plant_mode!r}; expected one of "
-            f"'two_port', 'closing_pipe', 'screening'."
-        )
-
-    # Hot port (supply slack): pins T = supply_slack_t_k, p = 1.0 at the
-    # slack junction.  Always present.
-    mx.create_ext_hydr_grid(
-        target_net,
-        node_id=slack_supply_junction,
-        t_k=supply_slack_t_k,
-        grid_key=mm.WATER_KEY,
-        name="Grid Connection Heat Supply",
-    )
-
-    if heat_plant_mode == "two_port":
-        mx.create_ext_hydr_grid(
-            target_net,
-            node_id=return_junction,
-            t_k=return_t_k,
-            pressure_pu=return_pressure_pu,
-            pin_temperature=return_pin_temperature,
-            grid_key=mm.WATER_KEY,
-            name="Grid Connection Heat Return",
-        )
-    else:
-        closing_length_m = _floor_length(
-            return_length_m
-            if return_length_m is not None
-            else default_length * length_scale
-        )
-        if return_diameter_m is not None:
-            closing_diameter_m = return_diameter_m
-        elif auto_diameter:
-            # The closing pipe returns the whole network's flow to the slack.
-            closing_diameter_m = _sized_diameter(
-                _pipe_design_kgs(slack_root), closing_length_m
-            )
-        else:
-            closing_diameter_m = default_diameter_m * 1.5
-        mx.create_water_pipe(
-            target_net,
-            from_node_id=return_junction,
-            to_node_id=slack_supply_junction,
-            diameter_m=closing_diameter_m,
-            length_m=closing_length_m,
-            temperature_ext_k=296.15,
-            roughness_m=0.001,
-            grid=heat_grid,
-        )
-        if not node_based_heat_loads and heat_plant_mode == "screening" and load_specs:
-            sink_capacity = total_load_q * 1e6 / (4180.0 * 30.0) * 5.0
-            mx.create_water_sink(
-                target_net,
-                node_id=return_junction,
-                mass_flow_kgs=round(sink_capacity, 6),
-                name="Grid Connection Heat Return Sink",
-            )
-
-    if node_based_heat_loads:
-        SAFETY = 5.0
-        for (p, c), pipe_id in supply_pipe_for_edge.items():
-            m_design = subtree.get(c, 0.0)
-            if m_design > 0:
-                pipe = target_net.branch_by_id(pipe_id)
-                pipe.model.m_U_design = m_design * SAFETY
-                pipe.model.mass_flow_nominal_kgs = m_design
-
-    if auto_diameter:
-        # Widen each supply pipe to carry its cumulative downstream demand at
-        # the design velocity_mps and inside its share of the pressure budget;
-        # trunk pipes near the slack end up widest.
-        for (p, c), pipe_id in supply_pipe_for_edge.items():
-            pipe = target_net.branch_by_id(pipe_id)
-            pipe.model.diameter_m = _sized_diameter(
-                _pipe_design_kgs(c), float(pipe.model.length_m)
-            )
-    else:
-        _warn_if_trunk_undersized(
-            total_load_q * 1e6 / (4180.0 * 30.0),
-            default_diameter_m,
-            heat_grid,
-            auto_v,
-        )
-
-    return bus_index_to_supply_junction, return_junction
+    return _HeatNetBuilder(SimpleNamespace(**locals())).build()
 
 
 def _drain_proportionally(items, get_mag, set_mag, remove, total) -> float:
@@ -1369,6 +1506,256 @@ _MIRROR_CREATORS = {
 }
 
 
+def _check_coupling_args(o) -> set:
+    """The lower-cased coupling types of ``o.couplings`` after checking the
+    numeric arguments of :func:`create_coupling_points_for_mes`."""
+    if not 0 <= o.regulation <= 1:
+        raise ValueError("regulation must be in [0, 1]")
+    if not 0 <= o.density <= 1:
+        raise ValueError("density must be in [0, 1]")
+    if o.cp_size_multiplier <= 0:
+        raise ValueError("cp_size_multiplier must be > 0")
+    for share_name in ("chp_p_share", "p2g_p_share", "p2h_p_share"):
+        if getattr(o, share_name) < 0:
+            raise ValueError(f"{share_name} must be >= 0")
+    coupling_set = {c.lower() for c in o.couplings}
+    unknown = coupling_set - {"chp", "p2g", "p2h"}
+    if unknown:
+        raise ValueError(f"unknown coupling types: {sorted(unknown)}")
+    if not coupling_set:
+        raise ValueError("couplings must contain at least one coupling type")
+    return coupling_set
+
+
+def _coupling_units(o, coupling_set, candidate_node_ids) -> list:
+    """``[(power node id, unit type)]`` of the units to build."""
+    rng = random.Random(o.seed)
+    # Selection uniform AND unit type are drawn for every candidate in one
+    # fixed pass, so both are per-node properties of (seed, base grid, node).
+    # Drawing the type only for *selected* nodes would shift the stream
+    # whenever a new node enters at a higher density and re-roll the existing
+    # fleet.
+    type_choices = sorted(coupling_set)
+    node_draws = [
+        (nid, rng.random(), rng.choice(type_choices))  # NOSONAR
+        for nid in candidate_node_ids
+    ]
+    if not o.centralized:
+        return [(nid, t) for nid, u, t in node_draws if u < o.density]
+    hub = (
+        o.central_node_id if o.central_node_id is not None else min(candidate_node_ids)
+    )
+    if hub not in candidate_node_ids:
+        raise ValueError(f"central_node_id={hub} is not in the gas/heat coupled set")
+    n_units = int(round(o.density * len(candidate_node_ids)))
+    return [(hub, t) for _, _, t in node_draws[:n_units]]
+
+
+class _CouplingFleet:
+    """Creates the units of :func:`create_coupling_points_for_mes`, whose
+    parameters are the attributes of ``o``, and sums their rated output per
+    carrier. With ``decoupled_generation`` a unit is recorded as its mirror
+    instead, created by ``create_mirrors`` after the primary drain."""
+
+    def __init__(self, o):
+        self.o = o
+        self.net = o.mes_net
+        # HHV [MJ/kg] of the gas fluid actually registered on the net, so coupling-
+        # point sizing uses the same heating value as the gas physics regardless of
+        # which gas type the grid was built with.
+        self.gas_hhv_mj = (
+            self.net.node_by_id(
+                next(iter(o.bus_to_gas_junc.values()))
+            ).grid.higher_heating_value_kwh_per_kg
+            * 3.6
+        )
+        self.power_out_mw = 0.0
+        self.gas_out_kgs = 0.0
+        self.heat_out_mw = 0.0
+        # (unit_type, power_node_id, {carrier: (attach_node_id, rated_output)}).
+        self.mirror_specs = []
+        self.created = []
+
+    def add(self, power_node_id, unit_type):
+        node = self.net.node_by_id(power_node_id)
+        p_ref_mw = _node_power_gen_mw(self.net, node) or _node_power_load_mw(
+            self.net, node
+        )
+        if p_ref_mw <= 0:
+            return
+        add_unit = {"chp": self._add_chp, "p2g": self._add_p2g, "p2h": self._add_p2h}
+        add_unit[unit_type](power_node_id, p_ref_mw)
+
+    def _add_chp(self, power_node_id, p_ref_mw):
+        o = self.o
+        gas_junc = o.bus_to_gas_junc[power_node_id]
+        heat_supply_junc = o.bus_to_heat_supply_junc[power_node_id]
+        chp_p_target_mw = o.chp_p_share * o.cp_size_multiplier * p_ref_mw
+        mass_flow_kgs = round(
+            chp_p_target_mw / max(o.chp_efficiency_power, 1e-3) / self.gas_hhv_mj,
+            6,
+        )
+        self.power_out_mw += mass_flow_kgs * self.gas_hhv_mj * o.chp_efficiency_power
+        self.heat_out_mw += mass_flow_kgs * self.gas_hhv_mj * o.chp_efficiency_heat
+        if o.decoupled_generation:
+            self.mirror_specs.append(
+                (
+                    "chp",
+                    power_node_id,
+                    {
+                        "el": (
+                            power_node_id,
+                            mass_flow_kgs * self.gas_hhv_mj * o.chp_efficiency_power,
+                        ),
+                        "heat": (
+                            heat_supply_junc,
+                            mass_flow_kgs * self.gas_hhv_mj * o.chp_efficiency_heat,
+                        ),
+                    },
+                )
+            )
+            return
+        if o.use_hg_variants:
+            uid = mx.create_chp_hg(
+                self.net,
+                power_node_id=power_node_id,
+                heat_node_id=heat_supply_junc,
+                gas_node_id=gas_junc,
+                mass_flow_setpoint_kgs=mass_flow_kgs,
+                efficiency_power=o.chp_efficiency_power,
+                efficiency_heat=o.chp_efficiency_heat,
+                regulation=o.regulation,
+            )
+        else:
+            # Compounds discharge the heated water at heat_return_node_id
+            # (see res.py), so the supply junction goes there and the
+            # shared return junction feeds the intake - the same side the
+            # HG variants inject at (heat_node_id = supply).
+            uid = mx.create_chp(
+                self.net,
+                power_node_id=power_node_id,
+                heat_node_id=o.heat_return_junc,
+                heat_return_node_id=heat_supply_junc,
+                gas_node_id=gas_junc,
+                mass_flow_setpoint_kgs=mass_flow_kgs,
+                diameter_m=o.chp_diameter_m,
+                efficiency_power=o.chp_efficiency_power,
+                efficiency_heat=o.chp_efficiency_heat,
+                regulation=o.regulation,
+            )
+        self.created.append({"type": "chp", "node": power_node_id, "id": uid})
+
+    def _add_p2g(self, power_node_id, p_ref_mw):
+        o = self.o
+        gas_junc = o.bus_to_gas_junc[power_node_id]
+        p2g_p_in_mw = o.p2g_p_share * o.cp_size_multiplier * p_ref_mw
+        mass_flow_kgs = round(o.p2g_efficiency * p2g_p_in_mw / self.gas_hhv_mj, 6)
+        self.gas_out_kgs += mass_flow_kgs
+        if o.decoupled_generation:
+            self.mirror_specs.append(
+                ("p2g", power_node_id, {"gas": (gas_junc, mass_flow_kgs)})
+            )
+            return
+        bid = mx.create_p2g(
+            self.net,
+            from_node_id=power_node_id,
+            to_node_id=gas_junc,
+            efficiency=o.p2g_efficiency,
+            mass_flow_setpoint_kgs=mass_flow_kgs,
+            regulation=o.regulation,
+        )
+        self.created.append({"type": "p2g", "node": power_node_id, "id": bid})
+
+    def _add_p2h(self, power_node_id, p_ref_mw):
+        o = self.o
+        heat_supply_junc = o.bus_to_heat_supply_junc[power_node_id]
+        p2h_p_in_mw = o.p2h_p_share * o.cp_size_multiplier * p_ref_mw
+        heat_mw = round(p2h_p_in_mw * o.p2h_efficiency, 6)
+        self.heat_out_mw += heat_mw
+        if o.decoupled_generation:
+            self.mirror_specs.append(
+                ("p2h", power_node_id, {"heat": (heat_supply_junc, heat_mw)})
+            )
+            return
+        if o.use_hg_variants:
+            uid = mx.create_p2h_hg(
+                self.net,
+                power_node_id=power_node_id,
+                heat_node_id=heat_supply_junc,
+                heat_energy_mw=heat_mw,
+                efficiency=o.p2h_efficiency,
+                regulation=o.regulation,
+            )
+        else:
+            # Same orientation as the CHP compound: heated water is
+            # discharged at heat_return_node_id = supply junction.
+            uid = mx.create_p2h(
+                self.net,
+                power_node_id=power_node_id,
+                heat_node_id=o.heat_return_junc,
+                heat_return_node_id=heat_supply_junc,
+                heat_energy_mw=heat_mw,
+                diameter_m=o.p2h_diameter_m,
+                efficiency=o.p2h_efficiency,
+                regulation=o.regulation,
+            )
+        self.created.append({"type": "p2h", "node": power_node_id, "id": uid})
+
+    def replace_primary_generation(self):
+        """Drain primary generation so total rated capacity per carrier stays
+        invariant."""
+        net = self.net
+        # Measure the gas primary pool BEFORE draining: a gas distribution grid may
+        # carry no distributed primary gas generation (gas_gen_share=0), in which
+        # case there is nothing for P2G to displace and its gas output is additive
+        # green gas, not a replacement - so an empty pool is NOT an invariance
+        # violation and the gas check is skipped (electricity/heat still enforced).
+        gas_primary_pool_kgs = sum(
+            abs(float(getattr(c.model, "mass_flow_kgs", 0.0) or 0.0))
+            for c in net.childs
+            if isinstance(c.model, mm.Source) and isinstance(c.grid, mm.GasGrid)
+        )
+        unabsorbed_p = _drain_power_gen_capacity(net, self.power_out_mw)
+        unabsorbed_g = _drain_gas_source_capacity(net, self.gas_out_kgs)
+        unabsorbed_h = _drain_heat_gen_capacity(net, self.heat_out_mw)
+        checks = [
+            ("PowerGenerator", self.power_out_mw, unabsorbed_p),
+            ("heat (HeatGenerator + HX-Gen)", self.heat_out_mw, unabsorbed_h),
+        ]
+        if gas_primary_pool_kgs > 1e-12:
+            checks.append(("gas Source", self.gas_out_kgs, unabsorbed_g))
+        for label, asked, left in checks:
+            if left > 1e-9 and asked > 0:
+                # Hard error by design: an unabsorbed remainder means the CP
+                # output exceeds the primary pool, so total rated capacity is
+                # NOT invariant any more and every density-sweep comparison
+                # built on that invariance is silently biased.
+                raise ValueError(
+                    f"replace_primary_generation: {label} pool absorbed "
+                    f"{asked - left:g} of {asked:g} requested; {left:g} "
+                    f"unabsorbed. CP output exceeds the primary pool - "
+                    f"capacity invariance would break. Reduce CP density / "
+                    f"size (or raise the primary generation share)."
+                )
+
+    def create_mirrors(self):
+        for unit_type, power_node_id, outputs in self.mirror_specs:
+            for carrier in ("el", "gas", "heat"):
+                if carrier not in outputs:
+                    continue
+                node_id, rated = outputs[carrier]
+                cid = _MIRROR_CREATORS[carrier](
+                    self.net, node_id, rated, f"mirror_cp_{unit_type}_{carrier}"
+                )
+                self.created.append(
+                    {
+                        "type": f"{unit_type}_mirror_{carrier}",
+                        "node": power_node_id,
+                        "id": cid,
+                    }
+                )
+
+
 def create_coupling_points_for_mes(
     mes_net: mm.Network,  # NOSONAR
     bus_to_gas_junc,
@@ -1435,258 +1822,24 @@ def create_coupling_points_for_mes(
 
     Returns ``list[{"type", "node", "id"}]``.
     """
-    if not 0 <= regulation <= 1:
-        raise ValueError("regulation must be in [0, 1]")
-    if not 0 <= density <= 1:
-        raise ValueError("density must be in [0, 1]")
-    if cp_size_multiplier <= 0:
-        raise ValueError("cp_size_multiplier must be > 0")
-    for share_name, share in (
-        ("chp_p_share", chp_p_share),
-        ("p2g_p_share", p2g_p_share),
-        ("p2h_p_share", p2h_p_share),
-    ):
-        if share < 0:
-            raise ValueError(f"{share_name} must be >= 0")
-
-    rng = random.Random(seed)
-
-    coupling_set = {c.lower() for c in couplings}
-    valid = {"chp", "p2g", "p2h"}
-    unknown = coupling_set - valid
-    if unknown:
-        raise ValueError(f"unknown coupling types: {sorted(unknown)}")
-    if not coupling_set:
-        raise ValueError("couplings must contain at least one coupling type")
-
+    o = SimpleNamespace(**locals())
+    coupling_set = _check_coupling_args(o)
     candidate_node_ids = [
         nid for nid in bus_to_gas_junc.keys() if nid in bus_to_heat_supply_junc
     ]
     if not candidate_node_ids:
         raise ValueError("no nodes are coupled to both gas and heat supply")
 
-    # Selection uniform AND unit type are drawn for every candidate in one
-    # fixed pass, so both are per-node properties of (seed, base grid, node).
-    # Drawing the type only for *selected* nodes would shift the stream
-    # whenever a new node enters at a higher density and re-roll the existing
-    # fleet.
-    type_choices = sorted(coupling_set)
-    node_draws = [
-        (nid, rng.random(), rng.choice(type_choices))  # NOSONAR
-        for nid in candidate_node_ids
-    ]
-
-    if centralized:
-        hub = (
-            central_node_id if central_node_id is not None else min(candidate_node_ids)
-        )
-        if hub not in candidate_node_ids:
-            raise ValueError(
-                f"central_node_id={hub} is not in the gas/heat coupled set"
-            )
-        n_units = int(round(density * len(candidate_node_ids)))
-        target_units = [(hub, t) for _, _, t in node_draws[:n_units]]
-    else:
-        target_units = [(nid, t) for nid, u, t in node_draws if u < density]
-
-    created = []
-
-    # HHV [MJ/kg] of the gas fluid actually registered on the net, so coupling-
-    # point sizing uses the same heating value as the gas physics regardless of
-    # which gas type the grid was built with.
-    gas_hhv_mj = (
-        mes_net.node_by_id(
-            next(iter(bus_to_gas_junc.values()))
-        ).grid.higher_heating_value_kwh_per_kg
-        * 3.6
-    )
-
-    cp_power_out_mw = 0.0
-    cp_gas_out_kgs = 0.0
-    cp_heat_out_mw = 0.0
-    # (unit_type, power_node_id, {carrier: (attach_node_id, rated_output)}).
-    # Creation is deferred until after the primary drain - see docstring.
-    mirror_specs = []
-    for power_node_id, unit_type in target_units:
-        gas_junc = bus_to_gas_junc[power_node_id]
-        heat_supply_junc = bus_to_heat_supply_junc[power_node_id]
-
-        node = mes_net.node_by_id(power_node_id)
-        p_ref_mw = _node_power_gen_mw(mes_net, node) or _node_power_load_mw(
-            mes_net, node
-        )
-        if p_ref_mw <= 0:
-            continue
-
-        if unit_type == "chp":
-            chp_p_target_mw = chp_p_share * cp_size_multiplier * p_ref_mw
-            mass_flow_kgs = round(
-                chp_p_target_mw / max(chp_efficiency_power, 1e-3) / gas_hhv_mj,
-                6,
-            )
-            cp_power_out_mw += mass_flow_kgs * gas_hhv_mj * chp_efficiency_power
-            cp_heat_out_mw += mass_flow_kgs * gas_hhv_mj * chp_efficiency_heat
-            if decoupled_generation:
-                mirror_specs.append(
-                    (
-                        "chp",
-                        power_node_id,
-                        {
-                            "el": (
-                                power_node_id,
-                                mass_flow_kgs * gas_hhv_mj * chp_efficiency_power,
-                            ),
-                            "heat": (
-                                heat_supply_junc,
-                                mass_flow_kgs * gas_hhv_mj * chp_efficiency_heat,
-                            ),
-                        },
-                    )
-                )
-                continue
-            if use_hg_variants:
-                uid = mx.create_chp_hg(
-                    mes_net,
-                    power_node_id=power_node_id,
-                    heat_node_id=heat_supply_junc,
-                    gas_node_id=gas_junc,
-                    mass_flow_setpoint_kgs=mass_flow_kgs,
-                    efficiency_power=chp_efficiency_power,
-                    efficiency_heat=chp_efficiency_heat,
-                    regulation=regulation,
-                )
-            else:
-                # Compounds discharge the heated water at heat_return_node_id
-                # (see res.py), so the supply junction goes there and the
-                # shared return junction feeds the intake - the same side the
-                # HG variants inject at (heat_node_id = supply).
-                uid = mx.create_chp(
-                    mes_net,
-                    power_node_id=power_node_id,
-                    heat_node_id=heat_return_junc,
-                    heat_return_node_id=heat_supply_junc,
-                    gas_node_id=gas_junc,
-                    mass_flow_setpoint_kgs=mass_flow_kgs,
-                    diameter_m=chp_diameter_m,
-                    efficiency_power=chp_efficiency_power,
-                    efficiency_heat=chp_efficiency_heat,
-                    regulation=regulation,
-                )
-            created.append({"type": "chp", "node": power_node_id, "id": uid})
-
-        elif unit_type == "p2g":
-            p2g_p_in_mw = p2g_p_share * cp_size_multiplier * p_ref_mw
-            mass_flow_kgs = round(p2g_efficiency * p2g_p_in_mw / gas_hhv_mj, 6)
-            cp_gas_out_kgs += mass_flow_kgs
-            if decoupled_generation:
-                mirror_specs.append(
-                    (
-                        "p2g",
-                        power_node_id,
-                        {"gas": (gas_junc, mass_flow_kgs)},
-                    )
-                )
-                continue
-            bid = mx.create_p2g(
-                mes_net,
-                from_node_id=power_node_id,
-                to_node_id=gas_junc,
-                efficiency=p2g_efficiency,
-                mass_flow_setpoint_kgs=mass_flow_kgs,
-                regulation=regulation,
-            )
-            created.append({"type": "p2g", "node": power_node_id, "id": bid})
-
-        elif unit_type == "p2h":
-            p2h_p_in_mw = p2h_p_share * cp_size_multiplier * p_ref_mw
-            heat_mw = round(p2h_p_in_mw * p2h_efficiency, 6)
-            cp_heat_out_mw += heat_mw
-            if decoupled_generation:
-                mirror_specs.append(
-                    (
-                        "p2h",
-                        power_node_id,
-                        {"heat": (heat_supply_junc, heat_mw)},
-                    )
-                )
-                continue
-            if use_hg_variants:
-                bid = mx.create_p2h_hg(
-                    mes_net,
-                    power_node_id=power_node_id,
-                    heat_node_id=heat_supply_junc,
-                    heat_energy_mw=heat_mw,
-                    efficiency=p2h_efficiency,
-                    regulation=regulation,
-                )
-                created.append({"type": "p2h", "node": power_node_id, "id": bid})
-            else:
-                # Same orientation as the CHP compound above: heated water is
-                # discharged at heat_return_node_id = supply junction.
-                uid = mx.create_p2h(
-                    mes_net,
-                    power_node_id=power_node_id,
-                    heat_node_id=heat_return_junc,
-                    heat_return_node_id=heat_supply_junc,
-                    heat_energy_mw=heat_mw,
-                    diameter_m=p2h_diameter_m,
-                    efficiency=p2h_efficiency,
-                    regulation=regulation,
-                )
-                created.append({"type": "p2h", "node": power_node_id, "id": uid})
-
+    fleet = _CouplingFleet(o)
+    for power_node_id, unit_type in _coupling_units(
+        o, coupling_set, candidate_node_ids
+    ):
+        fleet.add(power_node_id, unit_type)
     if replace_primary_generation:
-        # Drain primary generation so total rated capacity per carrier stays invariant.
-        # Measure the gas primary pool BEFORE draining: a gas distribution grid may
-        # carry no distributed primary gas generation (gas_gen_share=0), in which
-        # case there is nothing for P2G to displace and its gas output is additive
-        # green gas, not a replacement - so an empty pool is NOT an invariance
-        # violation and the gas check is skipped (electricity/heat still enforced).
-        gas_primary_pool_kgs = sum(
-            abs(float(getattr(c.model, "mass_flow_kgs", 0.0) or 0.0))
-            for c in mes_net.childs
-            if isinstance(c.model, mm.Source) and isinstance(c.grid, mm.GasGrid)
-        )
-        unabsorbed_p = _drain_power_gen_capacity(mes_net, cp_power_out_mw)
-        unabsorbed_g = _drain_gas_source_capacity(mes_net, cp_gas_out_kgs)
-        unabsorbed_h = _drain_heat_gen_capacity(mes_net, cp_heat_out_mw)
-        checks = [
-            ("PowerGenerator", cp_power_out_mw, unabsorbed_p),
-            ("heat (HeatGenerator + HX-Gen)", cp_heat_out_mw, unabsorbed_h),
-        ]
-        if gas_primary_pool_kgs > 1e-12:
-            checks.append(("gas Source", cp_gas_out_kgs, unabsorbed_g))
-        for label, asked, left in checks:
-            if left > 1e-9 and asked > 0:
-                # Hard error by design: an unabsorbed remainder means the CP
-                # output exceeds the primary pool, so total rated capacity is
-                # NOT invariant any more and every density-sweep comparison
-                # built on that invariance is silently biased.
-                raise ValueError(
-                    f"replace_primary_generation: {label} pool absorbed "
-                    f"{asked - left:g} of {asked:g} requested; {left:g} "
-                    f"unabsorbed. CP output exceeds the primary pool - "
-                    f"capacity invariance would break. Reduce CP density / "
-                    f"size (or raise the primary generation share)."
-                )
-
-    for unit_type, power_node_id, outputs in mirror_specs:
-        for carrier in ("el", "gas", "heat"):
-            if carrier not in outputs:
-                continue
-            node_id, rated = outputs[carrier]
-            cid = _MIRROR_CREATORS[carrier](
-                mes_net, node_id, rated, f"mirror_cp_{unit_type}_{carrier}"
-            )
-            created.append(
-                {
-                    "type": f"{unit_type}_mirror_{carrier}",
-                    "node": power_node_id,
-                    "id": cid,
-                }
-            )
-
-    return created
+        fleet.replace_primary_generation()
+    # The mirrors are created after the drain so it cannot absorb them.
+    fleet.create_mirrors()
+    return fleet.created
 
 
 def generate_supply_return_mes_based_on_power_net(

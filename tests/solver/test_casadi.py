@@ -395,23 +395,42 @@ def test_compound_series_take_the_reuse_fast_path_and_match_the_rebuild_loop(
     assert el_fast[2, 0] == pytest.approx(0.3 * el_fast[0, 0], rel=1e-4)
 
 
-def test_temporal_network_skips_reuse_fast_path(monkeypatch):
-    import monee.simulation.timeseries as tsmod
+def test_temporal_network_takes_reuse_fast_path_and_matches_the_rebuild_loop():
+    """Regression: any temporal coupling (storage, LTC, linepack) disabled the
+    graph reuse, as the driver carried no inter-step state. It now reads the
+    previous step's state as parameters; the first step, here the steady one
+    of first_step_steady_state, is solved by the rebuild loop."""
+    from monee.model.grid import GasGrid, WaterGrid
+    from monee.network import create_urban_district_net
 
-    calls = {"reuse": 0}
-    orig = tsmod._run_casadi_reuse
+    def _child(net, model_type, grid_type):
+        return next(
+            c.id
+            for n in net.nodes
+            if isinstance(n.grid, grid_type)
+            for c in net.childs_by_ids(n.child_ids)
+            if isinstance(c.model, model_type)
+        )
 
-    def _spy(*a, **k):
-        calls["reuse"] += 1
-        return orig(*a, **k)
+    def _run(reuse):
+        net = create_urban_district_net()
+        net.add_extension(mm.LumpedThermalCapacitance(first_step_steady_state=True))
+        net.add_extension(mm.GasLinepack(first_step_steady_state=True))
+        td = TimeseriesData()
+        supply = _child(net, mm.ExtHydrGrid, WaterGrid)
+        td.add_child_series(supply, "t_k", [356.0, 340.0, 340.0, 350.0])
+        gas_sink = _child(net, mm.Sink, GasGrid)
+        td.add_child_series(gas_sink, "mass_flow_kgs", [0.04, 0.12, 0.12, 0.04])
+        return monee.run_timeseries(net, td, dt_h=0.25, reuse=reuse)
 
-    monkeypatch.setattr(tsmod, "_run_casadi_reuse", _spy)
+    fast, rebuilt = _run("require"), _run(False)
 
-    net, sid = _el_net_with_storage()
-    td = TimeseriesData()
-    td.add_child_series(sid, "p_mw", [1.0, -0.5, 0.8])
-    monee.run_timeseries(net, td, steps=3, backend="casadi", simulation=True)
-    assert calls["reuse"] == 0  # storage = temporal coupling -> per-step loop
+    assert fast.reuse_path == "casadi"
+    assert fast.failed_steps == rebuilt.failed_steps == []
+    for model, attr in ((mm.Junction, "t_pu"), (mm.GasPipe, "linepack_kg")):
+        a = fast.get_result_for(model, attr).to_numpy()
+        b = rebuilt.get_result_for(model, attr).to_numpy()
+        assert np.max(np.abs(a - b)) < 1e-6 * np.max(np.abs(b))
 
 
 def test_resolve_multi_period_casadi_backend():
@@ -526,7 +545,7 @@ def _single_gas_pipe_net(mass_flow_kgs=0.12):
     return pn
 
 
-def test_relaxed_gas_formulation_warns_on_casadi():
+def test_relaxed_gas_formulation_is_restored_on_casadi():
     # GIVEN the epigraph-relaxed gas formulation solved on IPOPT, which relaxes
     # its direction binary.
     from monee.solver.core import reset_validation_summary_counts
@@ -537,10 +556,14 @@ def test_relaxed_gas_formulation_warns_on_casadi():
             _single_gas_pipe_net(), formulation="convex_miqcqp"
         )
 
-    # THEN the untightened relaxation is reported instead of silently returning
-    # a pressure drop that is several times the Weymouth value.
+    # THEN the slack epigraph is restored to the exact Weymouth state instead of
+    # returning a pressure drop that is several times the Weymouth value.
     assert result.success
-    assert any(w.category == "relaxation" for w in result.warnings)
+    assert not any(w.category == "relaxation" for w in result.warnings)
+    exact = monee.run_energy_flow(_single_gas_pipe_net())
+    assert result.get(mm.Junction)["pressure_pu"].to_list() == pytest.approx(
+        exact.get(mm.Junction)["pressure_pu"].to_list(), abs=1e-6
+    )
 
 
 def test_default_gas_formulation_does_not_warn(caplog):
@@ -630,6 +653,41 @@ def test_acceptable_level_stop_is_reported_as_a_warning(caplog):
     assert result.termination_condition == "Solved_To_Acceptable_Level"
     assert result.solver_status == "warning"
     assert any("Solved_To_Acceptable_Level" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("simulation", [False, True])
+def test_build_once_timeseries_judges_its_status_like_the_per_step_path(
+    simulation, monkeypatch
+):
+    # GIVEN a formulation with objective terms (MISOCP losses), solved by the
+    # build-once driver and by the per-step solver
+    import monee.solver.casadi as casadi_mod
+    from monee.model.formulation import EL_MISOCP_FORMULATION
+
+    seen = []
+    status_fields = casadi_mod._status_fields
+
+    def spy(stats, simulation=False):
+        seen.append(simulation)
+        return status_fields(stats, simulation=simulation)
+
+    monkeypatch.setattr(casadi_mod, "_status_fields", spy)
+    net, _ = _two_bus_net()
+    ts = CasADiTimeseries(
+        net,
+        _load_profile_td(net, 1),
+        formulation=EL_MISOCP_FORMULATION,
+        simulation=simulation,
+    )
+
+    # WHEN
+    ts.step_result(0)
+    CasADiSolver(start="flat").solve(
+        net.copy(), formulation=EL_MISOCP_FORMULATION, simulation=simulation
+    )
+
+    # THEN both treat an acceptable stop as an optimization's only when it is one
+    assert seen == [simulation, simulation]
 
 
 def test_non_converged_solve_is_retried_with_an_adaptive_barrier(monkeypatch, caplog):
@@ -842,3 +900,112 @@ def test_water_pipes_report_their_heat_loss():
     )
     assert np.allclose(pipes["heat_loss_mw"], expected)
     assert (pipes["heat_loss_mw"] > 0).all()
+
+
+def _pipe_loss_exponents(net, pipes):
+    from monee.model.phys.nonlinear.hf import SPECIFIC_HEAT_CAP_WATER
+    from monee.model.phys.nonlinear.wf import pipe_insulation_ua
+
+    ua = {
+        br.id: pipe_insulation_ua(br.model) / SPECIFIC_HEAT_CAP_WATER
+        for br in net.branches
+    }
+    return pipes["id"].map(ua).to_numpy() / pipes["mass_flow_mag_kgs"].to_numpy()
+
+
+def test_exact_heat_loss_follows_the_exponential_decay():
+    from monee.model.formulation import make_heat_nlp_formulation
+    from tests.util import create_water_loop
+
+    net, _, _, _ = create_water_loop(source_t_k=330)
+    rational = monee.run_energy_flow(net.copy()).get(mm.WaterPipe)
+
+    result = monee.run_energy_flow(
+        net, formulation=make_heat_nlp_formulation(heat_loss="exact")
+    )
+
+    pipes = result.get(mm.WaterPipe)
+    x = _pipe_loss_exponents(net, pipes)
+    assert result.success
+    assert x.max() > 1  # a near-stagnant pipe, where the two laws differ
+    assert np.allclose(pipes["alpha"], np.exp(-x), atol=1e-8)
+    assert pipes["t_out_pu"].min() < rational["t_out_pu"].min() - 0.01
+
+
+def test_segmented_heat_loss_matches_a_pipe_split_into_cells():
+    from monee.model.formulation import make_heat_nlp_formulation
+    from tests.util import WATER_LOOP_PIPE_L, create_water_loop
+
+    split, _, _, _ = create_water_loop(source_t_k=330)
+    for pipe in [br.id for br in split.branches]:
+        mx.split_pipe(split, pipe, 4)
+    net, n0, n1, n2 = create_water_loop(source_t_k=330)
+
+    result = monee.run_energy_flow(
+        net,
+        formulation=make_heat_nlp_formulation(segment_length_m=WATER_LOOP_PIPE_L / 4),
+    )
+
+    pipes = result.get(mm.WaterPipe)
+    x = _pipe_loss_exponents(net, pipes)
+    assert np.allclose(pipes["alpha"], (1 + x / 4) ** -4, atol=1e-7)
+    t = result.dataframes["Junction"].set_index("id")["t_pu"]
+    t_split = (
+        monee.run_energy_flow(split).dataframes["Junction"].set_index("id")["t_pu"]
+    )
+    assert np.allclose(t.loc[[n0, n1, n2]], t_split.loc[[n0, n1, n2]], atol=1e-6)
+
+
+def test_heat_loss_cells_are_powers_of_two_no_longer_than_asked():
+    from monee.model.formulation import make_heat_nlp_formulation
+    from monee.model.formulation.common import heat_loss_cells
+
+    assert heat_loss_cells(900, None) == 1
+    assert heat_loss_cells(900, 1000) == 1
+    assert heat_loss_cells(900, 300) == 4
+    assert heat_loss_cells(4420, 100) == 64
+    with pytest.raises(ValueError, match="exact law"):
+        make_heat_nlp_formulation(heat_loss="exact", segment_length_m=100)
+    with pytest.raises(ValueError, match="heat_loss"):
+        make_heat_nlp_formulation(heat_loss="exponential")
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        "make_heat_nlp_formulation",
+        "make_heat_nonconvex_miqcqp_formulation",
+        "make_heat_nonconvex_pwl_formulation",
+    ],
+)
+@pytest.mark.parametrize("segment_length_m", [0, -100.0])
+def test_every_segmented_formulation_rejects_a_non_positive_cell(
+    factory, segment_length_m
+):
+    import monee.model.formulation as formulations
+
+    with pytest.raises(ValueError, match="segment_length_m must be > 0"):
+        getattr(formulations, factory)(segment_length_m=segment_length_m)
+
+
+def test_a_variable_no_row_mentions_is_fixed_at_its_start():
+    # GIVEN a flow-like variable bounded below only that appears in no
+    # constraint and no objective term (the barrier would push it upwards)
+    import casadi as ca
+
+    from monee.solver.casadi import CasModel, CasSym, _assemble_nlp_vectors
+
+    used, unused = ca.SX.sym("used"), ca.SX.sym("unused")
+    m = CasModel()
+    m.Equation(CasSym(used) == 1.0)
+    reg = [
+        {"sx": used, "x0": 0.5, "lb": 0.0, "ub": float("inf")},
+        {"sx": unused, "x0": 1.0, "lb": 0.0, "ub": float("inf")},
+    ]
+
+    # WHEN
+    _X, _x0, lbx, ubx, *_ = _assemble_nlp_vectors(reg, m)
+
+    # THEN only the unused one is fixed, at its start
+    assert list(np.array(lbx).flatten()) == [0.0, 1.0]
+    assert list(np.array(ubx).flatten()) == [float("inf"), 1.0]

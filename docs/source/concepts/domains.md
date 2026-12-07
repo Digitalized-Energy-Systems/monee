@@ -69,8 +69,11 @@ $$C^2 = \frac{\pi^2 D^5}{16 \, L \, R \, T_\text{gas} \, Z}$$
 
 where *D* is the inner diameter, *L* is the pipe length, *R* is the specific
 gas constant, *T*\_gas is the gas temperature, and *Z* is the compressibility
-factor. Gas density along each pipe is computed from the ideal-gas law
-using the average pressure between the two endpoints.
+factor. Gas density along each pipe is the real-gas
+$\rho = p M / (Z R T)$ at the average pressure between the two endpoints: the
+exact mean of a steady isothermal pipe,
+$\tfrac{2}{3}(p_i^2 + p_i p_j + p_j^2)/(p_i + p_j)$, on pipes with linepack
+under the NLP formulation, and the linearised mean elsewhere.
 
 | Variable | Symbol | Unit |
 |---|---|---|
@@ -90,7 +93,9 @@ is split into two non-negative variables $\dot{m}_{ij}$ / $\dot{m}_{ji}$
 convention `direction == 0` means *forward* flow, carried by
 `mass_flow_neg_kgs`. The squared flows enter through a convex epigraph relaxation
 kept tight by a small objective term, so MIQCP solvers recognise the problem
-as a MISOCP.
+as a MISOCP. Under an economic objective that term is negligible and the
+epigraph comes back slack; the solve then replaces it by the exact Weymouth
+state of the solved injections (`restore_exact_weymouth`).
 
 That split fixes the sign of the reported flow: every hydraulic branch reports
 `mass_flow_kgs = mass_flow_pos_kgs - mass_flow_neg_kgs`, so `mass_flow_kgs`
@@ -196,7 +201,7 @@ smooth NLP gas and water/heat formulations (`GAS_NLP_FORMULATION`,
 
 | Mode | Friction factor | When to use |
 |---|---|---|
-| `constant` (default) | Per-pipe constant: the turbulent Swamee-Jain asymptote $f = 0.25 / \log_{10}\!\big(\tfrac{\epsilon}{3.7 D}\big)^2$ | Turbulent networks (Re ≳ 10⁴). It is the fully rough limit, so it is a lower bound: in a district heating network (Re 10⁵ to 10⁶, ε = 0.1 mm) the Reynolds-dependent factor (`nonlinear`) is 5 to 10 % higher, and so is the pressure drop |
+| `constant` (default) | Per-pipe constant: the turbulent Swamee-Jain asymptote $f = 0.25 / \log_{10}\!\big(\tfrac{\epsilon}{3.7 D}\big)^2$ | Turbulent networks (Re ≳ 10⁴). It is the fully rough limit, so it is a lower bound: in a district heating network (Re 10⁵ to 10⁶, ε = 0.1 mm) the Reynolds-dependent factor (`nonlinear`) is 5 to 10 % higher, and so is the pressure drop; in the gas grid of a district case study the Colebrook drop was 69 % higher |
 | `hybrid` | Hagen-Poiseuille laminar term ($64/\mathrm{Re}$, linear in flow) plus the fully-rough turbulent term; matches pandapipes' default Nikuradse law and stays QCQP-representable | Mixed laminar/turbulent networks where a closed-form variable friction is enough |
 | `pwl` | Piecewise function of the flow: a cubic-spline interpolation of the full drop term over log-spaced breakpoints | Laminar-heavy networks needing a variable friction without a Reynolds closure |
 | `nonlinear` | Smooth sigmoid blend of the laminar law and Swamee-Jain, Reynolds-coupled | Laminar-heavy networks solved as pure NLPs |
@@ -204,7 +209,14 @@ smooth NLP gas and water/heat formulations (`GAS_NLP_FORMULATION`,
 The constant mode depends only on relative roughness ε/D, so friction,
 Reynolds number and the friction-flow bilinear all drop out of the solver
 model. The price is accuracy at low flow: in the laminar regime (Re < 2 300)
-it under-estimates the pressure drop.
+it under-estimates the pressure drop. The bilinear heat MIQCQP
+(`HEAT_NONCONVEX_MIQCQP_FORMULATION`) uses the same constant, so a pressure
+limit it enforces holds for the fully rough drop only; in an optimisation
+that has to hold the Reynolds-dependent drop, use
+`make_heat_nonconvex_pwl_formulation` (a piecewise-linear interpolation of
+the Reynolds-dependent drop term), or
+check the dispatch with an NLP simulation at `friction_model="nonlinear"`
+and tighten the limit.
 
 The pwl mode restores variable friction as one odd cubic spline
 $\psi(\dot{m}) = f\!\big(\mathrm{Re}(\dot{m})\big) \cdot \dot{m} |\dot{m}|$ of the
@@ -257,6 +269,21 @@ $$\alpha = \frac{\dot{m} \, c_p}{\dot{m} \, c_p + UA},
 with λ the insulation conductivity and *r*\_o, *r*\_i the outer and inner
 insulation radii. This rational form is the first-order equivalent of the
 exponential decay law and stays well-defined at zero flow.
+
+With *x* = *UA* / (*ṁ c*\_p), the rational law gives α = 1/(1+*x*) where the
+steady solution is α = e^−*x*. It always loses less heat, by about *x*²/2 of
+the inlet's excess temperature, which matters at low flow in long pipes. Two
+opt-in variants tighten it:
+
+- `make_heat_nlp_formulation(heat_loss="exact")` uses α = e^−*x* (NLP only).
+- `segment_length_m=...` (on `make_heat_nlp_formulation`,
+  `make_heat_nonconvex_miqcqp_formulation` and
+  `make_heat_nonconvex_pwl_formulation`) applies the rational law to equal
+  cells of at most that length, α = (1 + *x*/*n*)^−*n*, with *n* the smallest
+  power of two whose cells are no longer than `segment_length_m` (a value
+  of zero or less raises `ValueError`). The law stays quadratic (log₂ *n* extra
+  bilinear equations per pipe), so it also works in the MIQCQP. The result
+  equals splitting the pipe with `express.split_pipe`, without new junctions.
 
 | Variable | Symbol | Unit |
 |---|---|---|

@@ -23,6 +23,7 @@ from monee.network.mes import create_heat_supply_return_net_for_power, get_lengt
 from monee.problem.min_load_shedding import create_min_load_shedding_problem
 from monee.simulation.timeseries import TimeseriesData
 from monee.solver import GEKKOSolver
+from tests.util import simbench_net, simbench_power_net
 
 # Match the gas grid the generators build (lgas) so the expected CP-output
 # computations use the same heating value as the sizing/physics.
@@ -240,12 +241,7 @@ def create_large_lv_simbench(
 ):
 
     def create():
-        import simbench
-
-        from monee.io.from_pandapower import from_pandapower_net
-
-        net = simbench.get_simbench_net(simbench_code)
-        mn = from_pandapower_net(net)
+        mn = simbench_power_net(simbench_code)
         mes = generate_supply_return_mes_based_on_power_net(
             mn,
             coupling_density=density,
@@ -277,12 +273,7 @@ def create_large_mv_simbench(
 ):
 
     def create():
-        import simbench
-
-        from monee.io.from_pandapower import from_pandapower_net
-
-        net = simbench.get_simbench_net(simbench_code)
-        mn = from_pandapower_net(net)
+        mn = simbench_power_net(simbench_code)
         mes = generate_supply_return_mes_based_on_power_net(
             mn,
             coupling_density=density,
@@ -337,12 +328,7 @@ def test_generate_synapse():
 def test_generate_mes():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     mes = generate_supply_return_mes_based_on_power_net(
         mn,
         coupling_density=0.20,
@@ -418,13 +404,9 @@ def test_generate_mes():
 @pytest.mark.pptest
 def test_generate_mes_min_load_shedding():
 
-    # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    # GIVEN the smallest simbench LV grid on which one partition still drops a
+    # junction to the 0.7 bound (rural3 takes SCIP about 2 minutes)
+    mn = simbench_power_net("1-LV-semiurb4--0-no_sw")
     mes = generate_supply_return_mes_based_on_power_net(
         mn,
         coupling_density=0.5,
@@ -502,12 +484,7 @@ def test_generate_mes_min_load_shedding():
 def test_generate_mes_gas_extra_mesh_pipes_reduce_bridges():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     common = dict(
         coupling_density=0.5,
         centralized=False,
@@ -538,12 +515,7 @@ def test_generate_mes_gas_extra_mesh_pipes_reduce_bridges():
 def test_generate_mes_cp_size_multiplier_scales_uniformly():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     common = dict(
         coupling_density=0.5,
         centralized=False,
@@ -589,12 +561,7 @@ def test_generate_mes_cp_size_multiplier_scales_uniformly():
 def test_generate_mes_replace_primary_generation_invariant():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     common = dict(
         coupling_density=0.5,
         centralized=False,
@@ -655,12 +622,7 @@ def test_generate_mes_replace_primary_generation_invariant():
 def test_generate_mes_decoupled_generation_mirror():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     common = dict(
         coupling_density=0.5,
         centralized=False,
@@ -832,12 +794,7 @@ def test_generate_mes_decoupled_generation_mirror():
 def test_generate_mes_node_heat_gen_share_and_replacement():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
     common = dict(
         coupling_density=0.5,
         centralized=False,
@@ -893,12 +850,7 @@ def test_generate_mes_node_heat_gen_share_and_replacement():
 def test_generate_mes_supply_slack_t_k_parameter():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
-
-    net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    mn = from_pandapower_net(net)
+    mn = simbench_power_net("1-LV-rural3--1-no_sw")
 
     # WHEN
     mes_default = generate_supply_return_mes_based_on_power_net(
@@ -922,14 +874,12 @@ def test_generate_mes_supply_slack_t_k_parameter():
 def test_generate_mes_storage_capabilities_timeseries():
 
     # GIVEN
-    import simbench
-
-    from monee.io.from_pandapower import from_pandapower_net
     from monee.io.from_simbench import obtain_simbench_profile_by_pp_net
 
-    pp_net = simbench.get_simbench_net("1-LV-rural3--1-no_sw")
-    full_el_td = obtain_simbench_profile_by_pp_net(pp_net)
-    mn = from_pandapower_net(pp_net)
+    full_el_td = obtain_simbench_profile_by_pp_net(
+        simbench_net("1-LV-semiurb4--0-no_sw")
+    )
+    mn = simbench_power_net("1-LV-semiurb4--0-no_sw")
     mes = generate_supply_return_mes_based_on_power_net(
         mn,
         coupling_density=0.5,
@@ -1153,6 +1103,26 @@ def test_heat_overlay_pipe_sizing_respects_the_pressure_budget():
 
     # AND the sized overlay solves where the velocity-only one does not
     assert run_energy_flow(sized).success
+
+
+def test_pressure_budget_diameter_is_public_and_inverts_the_darcy_drop():
+    import math
+
+    from monee.model.phys.core.hydraulics import friction_at_high_re
+    from monee.network import pressure_budget_diameter
+
+    # GIVEN 40 kg/s over 2 km of water with a 0.5 bar budget
+    m, length, dp, rho, eps = 40.0, 2000.0, 5e4, 977.8, 1e-4
+
+    # WHEN
+    d = pressure_budget_diameter(m, length, dp, rho, eps, 0.02)
+
+    # THEN its fully rough Darcy drop meets the budget
+    f = friction_at_high_re(d, eps)
+    assert 8 * f * length * m**2 / (rho * math.pi**2 * d**5) == pytest.approx(
+        dp, rel=1e-4
+    )
+    assert pressure_budget_diameter(m, length, dp, rho, eps, 0.5) == 0.5
 
 
 def _mes_fingerprint(mes):
