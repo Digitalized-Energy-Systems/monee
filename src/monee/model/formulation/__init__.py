@@ -27,6 +27,7 @@ from .bundles import (
     CONVEX_MIQCQP_FORMULATION,
     DEFAULT_SIMULATION_FORMULATION,
     EL_MISOCP_FORMULATION,
+    EL_QC_FORMULATION,
     EL_NLP_FORMULATION,
     EL_NONCONVEX_MIQCQP_FORMULATION,
     GAS_CONVEX_MIQCQP_FORMULATION,
@@ -39,6 +40,7 @@ from .bundles import (
     SMOOTH_NLP_FORMULATION,
     combine,
     make_convex_miqcqp_formulation,
+    make_el_qc_formulation,
     make_gas_milp_pwl_formulation,
     make_gas_nlp_formulation,
     make_heat_convex_milp_formulation,
@@ -72,6 +74,7 @@ __all__ = [
     # electricity
     "EL_NLP_FORMULATION",
     "EL_MISOCP_FORMULATION",
+    "EL_QC_FORMULATION",
     "EL_NONCONVEX_MIQCQP_FORMULATION",
     # gas
     "GAS_NLP_FORMULATION",
@@ -95,6 +98,7 @@ __all__ = [
     "DEFAULT_SIMULATION_FORMULATION",
     "make_smooth_nlp_formulation",
     "make_convex_miqcqp_formulation",
+    "make_el_qc_formulation",
     # gap diagnostics
     "mccormick_dhs_gap_bound_mw",
     "mccormick_dhs_gap_bound_k",
@@ -114,6 +118,7 @@ def _deprecated_constants():
     return {
         "AC_NETWORK_FORMULATION": lambda: EL_NLP_FORMULATION,
         "MISOCP_NETWORK_FORMULATION": lambda: EL_MISOCP_FORMULATION,
+        "QC_NETWORK_FORMULATION": lambda: EL_QC_FORMULATION,
         "NL_WEYMOUTH_NETWORK_FORMULATION": lambda: GAS_CONVEX_MIQCQP_FORMULATION,
         "SMOOTH_WEYMOUTH_NETWORK_FORMULATION": lambda: GAS_NLP_FORMULATION,
         "NL_DARCY_WEISBACH_NETWORK_FORMULATION": (
