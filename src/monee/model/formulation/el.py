@@ -7,7 +7,10 @@ from .misoc.el import (
     MISOCPElectricityNodeFormulation,
 )
 from .nonlinear.ac import ACElectricityBranchFormulation, ACElectricityNodeFormulation
-from .quadratic_convex.cq_with_switch import QCElectricityNodeFormulation, QCElectricityBranchFormulation
+from .quadratic_convex.cq_with_switch import (
+    QCElectricityBranchFormulation,
+    QCElectricityNodeFormulation,
+)
 
 AC_NETWORK_FORMULATION = NetworkFormulation(
     branch_type_to_formulations={GenericPowerBranch: ACElectricityBranchFormulation()},
@@ -21,8 +24,6 @@ MISOCP_NETWORK_FORMULATION = NetworkFormulation(
     node_type_to_formulations={Bus: MISOCPElectricityNodeFormulation()},
 )
 QC_NETWORK_FORMULATION = NetworkFormulation(
-    branch_type_to_formulations={
-        GenericPowerBranch: QCElectricityBranchFormulation()
-    },
+    branch_type_to_formulations={GenericPowerBranch: QCElectricityBranchFormulation()},
     node_type_to_formulations={Bus: QCElectricityNodeFormulation()},
 )

@@ -1,39 +1,26 @@
+# from monee.model.formulation import (AC_NETWORK_FORMULATION, MISOCP_NETWORK_FORMULATION, QC_NETWORK_FORMULATION)
+import matplotlib.pyplot as plt
+import numpy as np
 import pandapower as pp
 import pandas as pd
-import numpy as np
-from monee import mx, run_energy_flow, run_energy_flow_optimization
+
 import monee.model as mm
-#from monee.problem import create_load_shedding_optimization_problem
-from monee.solver.gekko import GEKKOSolver
-#from monee.model.formulation import (AC_NETWORK_FORMULATION, MISOCP_NETWORK_FORMULATION, QC_NETWORK_FORMULATION)
-import matplotlib.pyplot as plt
 
-
-import networkx as nx
-import pytest
-
-import monee
-#import monee.model as mm
-from monee import run_energy_flow, run_timeseries
-from monee.model import GasLinepack, LumpedThermalCapacitance
-from monee.model.core import value as mvalue
+# import monee.model as mm
+from monee import mx, run_energy_flow
 from monee.model.formulation import (
     EL_MISOCP_FORMULATION,
     EL_QC_FORMULATION,
-
 )
-from monee.model.grid import DEFAULT_GAS_HHV_MJ_PER_KG
-from monee.network import generate_supply_return_mes_based_on_power_net
-from monee.problem.min_load_shedding import create_min_load_shedding_problem
-from monee.simulation.timeseries import TimeseriesData
-from monee.solver import GEKKOSolver
+
+# from monee.problem import create_load_shedding_optimization_problem
 
 
 def PP_create_two_nodes_power_example(source_flow=0.1):
     net = pp.create_empty_network()
     bus0 = pp.create_bus(net, vn_kv=1)
     bus1 = pp.create_bus(net, vn_kv=1)
-    #pp.create_sgen(net, bus=bus0, p_mw=4)
+    # pp.create_sgen(net, bus=bus0, p_mw=4)
     pp.create_ext_grid(net, bus=bus0)
     pp.create_load(net, bus=bus1, p_mw=0.5, q_mvar=0)
 
@@ -45,9 +32,10 @@ def PP_create_two_nodes_power_example(source_flow=0.1):
         r_ohm_per_km=0.07,
         x_ohm_per_km=0.07,
         c_nf_per_km=0,
-        max_i_ka=3.19
+        max_i_ka=3.19,
     )
     return net
+
 
 def monee_create_two_nodes_power_example():
     net = mx.create_multi_energy_network()
@@ -56,8 +44,9 @@ def monee_create_two_nodes_power_example():
     mx.create_line(net, bus_0, bus_1, length_m=100, r_ohm_per_m=7e-5, x_ohm_per_m=7e-5)
     mx.create_ext_power_grid(net, bus_0)
     mx.create_power_load(net, bus_1, p_mw=0.5, q_mvar=0.0)
-    #mx.create_power_generator(net, bus_0, p_mw = 4.0)
+    # mx.create_power_generator(net, bus_0, p_mw = 4.0)
     return net
+
 
 def PP_create_three_string_network():
 
@@ -69,7 +58,7 @@ def PP_create_three_string_network():
         r_ohm_per_km=0.07,
         x_ohm_per_km=0.07,
         c_nf_per_km=0,
-        max_i_ka=3.19
+        max_i_ka=3.19,
     )
 
     pp.create_line_from_parameters(net, buses[0], buses[1], **line_args)
@@ -94,16 +83,19 @@ def PP_create_three_string_network():
     pp.create_line_from_parameters(net, buses[17], buses[18], **line_args)
     pp.create_line_from_parameters(net, buses[18], buses[19], **line_args)
 
-    load_buses = [2,3,5,6,8,10,11,12,14,16,18,19]
+    load_buses = [2, 3, 5, 6, 8, 10, 11, 12, 14, 16, 18, 19]
 
     for b in load_buses:
         pp.create_load(net, bus=buses[b], p_mw=0.5, q_mvar=0)
 
-    sgen_buses = [4,9,13,15,17]
+    sgen_buses = [4, 9, 13, 15, 17]
 
     for b in sgen_buses:
-        pp.create_sgen(net, bus=buses[b], p_mw=1.0, vm_pu=1.0,max_q_mvar=0.0, min_q_mvar=0.0)
+        pp.create_sgen(
+            net, bus=buses[b], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0
+        )
     return net
+
 
 def monee_create_three_string_network():
     net = mx.create_multi_energy_network()
@@ -147,6 +139,7 @@ def monee_create_three_string_network():
         mx.create_power_generator(net, buses[b], p_mw=1.0, q_mvar=0.0)
     return net
 
+
 def pp_create_11bus_low_meshed():
     net = pp.create_empty_network()
     buses = [pp.create_bus(net, vn_kv=1) for _ in range(11)]
@@ -158,7 +151,7 @@ def pp_create_11bus_low_meshed():
         r_ohm_per_km=0.07,
         x_ohm_per_km=0.07,
         c_nf_per_km=0,
-        max_i_ka=3.19
+        max_i_ka=3.19,
     )
 
     # three strings
@@ -183,8 +176,11 @@ def pp_create_11bus_low_meshed():
     for b in [2, 3, 5, 6, 8, 9, 10]:
         pp.create_load(net, bus=buses[b], p_mw=0.5, q_mvar=0)
     for b in [4, 7]:
-        pp.create_sgen(net, bus=buses[b], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0)
+        pp.create_sgen(
+            net, bus=buses[b], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0
+        )
     return net
+
 
 def monee_create_11bus_low_meshed():
     net = mx.create_multi_energy_network()
@@ -218,6 +214,7 @@ def monee_create_11bus_low_meshed():
         mx.create_power_generator(net, buses[b], p_mw=1.0, q_mvar=0.0)
     return net
 
+
 def pp_create_11bus_high_meshed():
     net = pp.create_empty_network()
     buses = [pp.create_bus(net, vn_kv=1) for _ in range(11)]
@@ -229,7 +226,7 @@ def pp_create_11bus_high_meshed():
         r_ohm_per_km=0.07,
         x_ohm_per_km=0.07,
         c_nf_per_km=0,
-        max_i_ka=3.19
+        max_i_ka=3.19,
     )
 
     # three strings
@@ -256,8 +253,11 @@ def pp_create_11bus_high_meshed():
     for b in [2, 3, 5, 6, 8, 9, 10]:
         pp.create_load(net, bus=buses[b], p_mw=0.5, q_mvar=0)
     for b in [4, 7]:
-        pp.create_sgen(net, bus=buses[b], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0)
+        pp.create_sgen(
+            net, bus=buses[b], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0
+        )
     return net
+
 
 def monee_create_11bus_high_meshed():
     net = mx.create_multi_energy_network()
@@ -294,11 +294,18 @@ def monee_create_11bus_high_meshed():
         mx.create_power_generator(net, buses[b], p_mw=1.0, q_mvar=0.0)
     return net
 
+
 def pp_create_66bus_high_meshed():
     net = pp.create_empty_network()
     buses = [pp.create_bus(net, vn_kv=1) for _ in range(66)]
     pp.create_ext_grid(net, bus=buses[0], vm_pu=1.0)
-    line_args = dict( length_km=0.1, r_ohm_per_km=0.07,  x_ohm_per_km=0.07, c_nf_per_km=0, max_i_ka=3.19)
+    line_args = dict(
+        length_km=0.1,
+        r_ohm_per_km=0.07,
+        x_ohm_per_km=0.07,
+        c_nf_per_km=0,
+        max_i_ka=3.19,
+    )
 
     feeders = []
     idx = 1
@@ -315,19 +322,25 @@ def pp_create_66bus_high_meshed():
         feeders.append(chain)
 
     while idx < 66:
-        pp.create_line_from_parameters(net, buses[feeders[-1][-1]], buses[idx], **line_args)
+        pp.create_line_from_parameters(
+            net, buses[feeders[-1][-1]], buses[idx], **line_args
+        )
         feeders[-1].append(idx)
         idx += 1
 
     for chain in feeders:
         for i in range(len(chain) - 2):
-            pp.create_line_from_parameters( net, buses[chain[i]], buses[chain[i+2]], **line_args )
+            pp.create_line_from_parameters(
+                net, buses[chain[i]], buses[chain[i + 2]], **line_args
+            )
 
     for i in range(len(feeders)):
-        for j in range(i+1, len(feeders)):
+        for j in range(i + 1, len(feeders)):
             for k in range(min(len(feeders[i]), len(feeders[j]))):
                 if k % 2 == 0:
-                    pp.create_line_from_parameters(net, buses[feeders[i][k]], buses[feeders[j][k]], **line_args)
+                    pp.create_line_from_parameters(
+                        net, buses[feeders[i][k]], buses[feeders[j][k]], **line_args
+                    )
 
     for i in range(1, 66, 3):
         j = (i + 7) % 66
@@ -340,8 +353,11 @@ def pp_create_66bus_high_meshed():
 
     for i in range(1, 66):
         if i % 10 == 0:
-            pp.create_sgen(net, bus=buses[i], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0)
+            pp.create_sgen(
+                net, bus=buses[i], p_mw=1.0, vm_pu=1.0, max_q_mvar=0.0, min_q_mvar=0.0
+            )
     return net
+
 
 def monee_create_66bus_high_meshed():
 
@@ -370,17 +386,14 @@ def monee_create_66bus_high_meshed():
 
     for chain in feeders:
         for i in range(len(chain) - 2):
-            mx.create_line(net, buses[chain[i]], buses[chain[i+2]], **line_args)
+            mx.create_line(net, buses[chain[i]], buses[chain[i + 2]], **line_args)
 
     for i in range(len(feeders)):
-        for j in range(i+1, len(feeders)):
+        for j in range(i + 1, len(feeders)):
             for k in range(min(len(feeders[i]), len(feeders[j]))):
                 if k % 2 == 0:
                     mx.create_line(
-                        net,
-                        buses[feeders[i][k]],
-                        buses[feeders[j][k]],
-                        **line_args
+                        net, buses[feeders[i][k]], buses[feeders[j][k]], **line_args
                     )
     for i in range(1, 66, 3):
         j = (i + 7) % 66
@@ -394,13 +407,14 @@ def monee_create_66bus_high_meshed():
             mx.create_power_generator(net, buses[i], p_mw=1.0, q_mvar=0.0)
     return net
 
+
 def PP_test_power_network(net, AC=True, show_results=False):
     print("Pandapower test_power_network")
-    if AC == True:
-        pp.runpp(net) #AC test
+    if AC:
+        pp.runpp(net)  # AC test
     else:
-        pp.rundcpp(net) #DC
-    if show_results == True:
+        pp.rundcpp(net)  # DC
+    if show_results:
         pd.set_option("display.max_columns", None)
 
         print("Solver results")
@@ -423,17 +437,19 @@ def PP_test_power_network(net, AC=True, show_results=False):
         net.res_line,
         net.res_load,
         net.res_sgen,
-        net.res_ext_grid
+        net.res_ext_grid,
     ]
     return result_tables
+
 
 def monee_test_power_network(monee_net, show_results=False):
     print("Monee test_power_network")
     monee_result = run_energy_flow(monee_net)
-    if show_results == True:
+    if show_results:
         print("monee results:\n", monee_result)
 
     return monee_result
+
 
 def compare_line_results(pp_net, monee_result, tol=1e-2):
     print("---------------------compare_line_results----------------------")
@@ -443,8 +459,8 @@ def compare_line_results(pp_net, monee_result, tol=1e-2):
     pp_df["to_bus"] = pp_df["to_bus"].astype(int)
 
     m_df = monee_result.dataframes["PowerLine"].copy()
-    m_df["from_bus"] = m_df["id"].apply(lambda x: x[0]) # id in from and to bus
-    m_df["to_bus"]   = m_df["id"].apply(lambda x: x[1])
+    m_df["from_bus"] = m_df["id"].apply(lambda x: x[0])  # id in from and to bus
+    m_df["to_bus"] = m_df["id"].apply(lambda x: x[1])
 
     merged = pd.merge(
         pp_df,
@@ -452,9 +468,9 @@ def compare_line_results(pp_net, monee_result, tol=1e-2):
         on=["from_bus", "to_bus"],
         suffixes=("_pp", "_monee"),
         how="outer",
-        indicator=True
+        indicator=True,
     )
-    #column results to be compared
+    # column results to be compared
     cols = [
         ("p_from_mw", "p_from_mw"),
         ("p_to_mw", "p_to_mw"),
@@ -466,14 +482,17 @@ def compare_line_results(pp_net, monee_result, tol=1e-2):
 
     for col_pp, col_m in cols:
         diff = np.abs(merged[f"{col_pp}_pp"] - merged[f"{col_m}_monee"])
-        tolerance_violation = merged[diff > tol] #tolerance defined in function call (currently set to 0.01, just random number set by me)
+        tolerance_violation = merged[
+            diff > tol
+        ]  # tolerance defined in function call (currently set to 0.01, just random number set by me)
 
         if not tolerance_violation.empty:
             print(f"\n Value Mismatch in {col_pp}:")
-            print(tolerance_violation[[
-                "from_bus", "to_bus",
-                f"{col_pp}_pp", f"{col_m}_monee"
-            ]])
+            print(
+                tolerance_violation[
+                    ["from_bus", "to_bus", f"{col_pp}_pp", f"{col_m}_monee"]
+                ]
+            )
             mismatches.append(col_pp)
 
     if not mismatches:
@@ -482,7 +501,7 @@ def compare_line_results(pp_net, monee_result, tol=1e-2):
         print("\n Mismatches found in:", mismatches)
 
 
-def pp_opf(net, AC = True, extgrid_bounds = (-10,10), show_details = False):
+def pp_opf(net, AC=True, extgrid_bounds=(-10, 10), show_details=False):
     net.sgen["p_nominal"] = net.sgen["p_mw"].copy()
     net.load["p_nominal"] = net.load["p_mw"].copy()
 
@@ -490,8 +509,8 @@ def pp_opf(net, AC = True, extgrid_bounds = (-10,10), show_details = False):
     net.sgen["controllable"] = True
     net.load["controllable"] = True
     net.ext_grid["controllable"] = True
-    #set bounds
-    bounds_el = (0.8, 1.2)#voltage bounds from monee problem
+    # set bounds
+    bounds_el = (0.8, 1.2)  # voltage bounds from monee problem
 
     net.bus["min_vm_pu"] = bounds_el[0]
     net.bus["max_vm_pu"] = bounds_el[1]
@@ -501,27 +520,29 @@ def pp_opf(net, AC = True, extgrid_bounds = (-10,10), show_details = False):
     net.load["max_q_mvar"] = net.load["q_mvar"]
 
     net.sgen["min_p_mw"] = 0.0
-    net.sgen["max_p_mw"] = net.sgen["p_mw"] #only down regulation possible
+    net.sgen["max_p_mw"] = net.sgen["p_mw"]  # only down regulation possible
     net.sgen["min_q_mvar"] = -net.sgen["p_mw"]
     net.sgen["max_q_mvar"] = net.sgen["p_mw"]
 
     net.ext_grid["min_p_mw"] = extgrid_bounds[0]
     net.ext_grid["max_p_mw"] = extgrid_bounds[1]
 
-
     # Costs from monee load shedding objective
     for i in net.load.index:
         pp.create_poly_cost(net, i, "load", cp1_eur_per_mw=-10.0)
     for i in net.sgen.index:
-        pp.create_poly_cost(net, i, "sgen", cp1_eur_per_mw=1.0) #no cost for sgeneration shedding
+        pp.create_poly_cost(
+            net, i, "sgen", cp1_eur_per_mw=1.0
+        )  # no cost for sgeneration shedding
     for i in net.ext_grid.index:
         pp.create_poly_cost(net, i, "ext_grid", cp1_eur_per_mw=5.0)
-    if AC == True:
-        pp.runopp(net) #AC
-    else: pp.rundcopp(net) #DC
+    if AC:
+        pp.runopp(net)  # AC
+    else:
+        pp.rundcopp(net)  # DC
     print(" pandapower OPF ")
     print("Objective:", net.res_cost)
-    if show_details == True:
+    if show_details:
         print("\nLoad results:")
         print(net.load[["bus"]].join(net.res_load))
 
@@ -529,27 +550,37 @@ def pp_opf(net, AC = True, extgrid_bounds = (-10,10), show_details = False):
         print(net.sgen[["bus"]].join(net.res_sgen))
     return net
 
+
 def print_monee_summary(monee_result):
-    #regulation in loads is =! 1 but p_mw is still 0.5 everywhere?
-    print("---------Monee: print summary of total Loads, Generator Ext. Grid power-------------------------")
+    # regulation in loads is =! 1 but p_mw is still 0.5 everywhere?
+    print(
+        "---------Monee: print summary of total Loads, Generator Ext. Grid power-------------------------"
+    )
     print(f"Objective: {monee_result.objective}")
     result_powerloads = monee_result.get(mm.PowerLoad)
-    result_powerloads["act_p_mw"] = result_powerloads["p_mw"]*result_powerloads["regulation"]
+    result_powerloads["act_p_mw"] = (
+        result_powerloads["p_mw"] * result_powerloads["regulation"]
+    )
     prov_loads = result_powerloads["act_p_mw"].sum()
     print("Monee: prov PowerLoads in total are: \n", prov_loads)
 
     result_generators = monee_result.get(mm.PowerGenerator)
-    result_generators["act_p_mw"] = result_generators["p_mw"]*result_generators["regulation"]
+    result_generators["act_p_mw"] = (
+        result_generators["p_mw"] * result_generators["regulation"]
+    )
     prov_generation = result_generators["act_p_mw"].sum()
-    print("Monee: prov Power Generator in total are: \n",prov_generation)
+    print("Monee: prov Power Generator in total are: \n", prov_generation)
 
     result_extgrid = monee_result.get(mm.ExtPowerGrid)
-    result_extgrid["act_p_mw"] = result_extgrid["p_mw"]*result_extgrid["regulation"]
+    result_extgrid["act_p_mw"] = result_extgrid["p_mw"] * result_extgrid["regulation"]
     prov_p_extgrid = result_extgrid["act_p_mw"].sum()
-    print("Monee: prov Power Ext grid in total are: \n",prov_p_extgrid)
+    print("Monee: prov Power Ext grid in total are: \n", prov_p_extgrid)
+
 
 def print_pp_summary(pp_net):
-    print("---------PandaPower: print summary of total Loads, Generator Ext. Grid power-------------------------")
+    print(
+        "---------PandaPower: print summary of total Loads, Generator Ext. Grid power-------------------------"
+    )
 
     # get cost calculation like in monee with deviation penalty
     load_shed = (pp_net.load["p_nominal"] - pp_net.res_load["p_mw"]).sum()
@@ -557,16 +588,15 @@ def print_pp_summary(pp_net):
     ext_usage = pp_net.res_ext_grid["p_mw"].abs().sum()
 
     monee_like_obj = (  # factors coming from monee load_shedding
-            10 * load_shed +
-            1 * sgen_dev +
-            5 * ext_usage
+        10 * load_shed + 1 * sgen_dev + 5 * ext_usage
     )
     print("Monee-like Objective with deviation penalty:", monee_like_obj)
     print("PP provided total load :", pp_net.res_load["p_mw"].sum())
     print("PP provided total generation:", pp_net.res_sgen["p_mw"].sum())
     print("PP provided total external grid power:", pp_net.res_ext_grid["p_mw"].sum())
 
-'''def monee_opf(monee_net, extgrid_bounds = (-10,10), show_details = False):
+
+"""def monee_opf(monee_net, extgrid_bounds = (-10,10), show_details = False):
     print("----------------------monee_opf--------------------")
     problem = create_load_shedding_optimization_problem(
         bounds_el=(0.8, 1.2),
@@ -583,14 +613,15 @@ def print_pp_summary(pp_net):
     if show_details == True:
         print("Run OPF for Monee Formulation")
         print(result)
-    return result'''
+    return result"""
+
 
 def compare_monee_results(result1, result2):
     lines1 = result1.get(mm.PowerLine)
     lines2 = result2.get(mm.PowerLine)
-    #mask = (lines1 != lines2).any(axis=0)
-    #lines1_mismatches = lines1.loc[:, mask]
-    #lines2_mismatches = lines2.loc[:, mask]
+    # mask = (lines1 != lines2).any(axis=0)
+    # lines1_mismatches = lines1.loc[:, mask]
+    # lines2_mismatches = lines2.loc[:, mask]
 
     print(f"lines1 : {lines1}")
     print(f"lines2 : {lines2}")
@@ -623,12 +654,13 @@ def compare_monee_results(result1, result2):
     lines2_mismatches = l2[cols_to_keep]
     print(f"lines 1 mismatches: {lines1_mismatches.columns} and {lines1_mismatches}")
     print(f"lines 2 mismatches: {lines2_mismatches.columns} and {lines2_mismatches}")
-    differences = lines1_mismatches-lines2_mismatches
+    differences = lines1_mismatches - lines2_mismatches
     avg_difference = differences.abs().mean()
-    diff_relativetoAC = avg_difference/lines2_mismatches.abs().mean()
+    diff_relativetoAC = avg_difference / lines2_mismatches.abs().mean()
     print(f"average difference: {avg_difference}")
     print(f"relative difference: {diff_relativetoAC}")
     return lines1_mismatches, lines2_mismatches
+
 
 def plot_column_compare(result1, result2):
     l1, l2 = result1.align(result2)
@@ -645,26 +677,40 @@ def plot_column_compare(result1, result2):
         plt.legend()
         plt.grid(True)
         plt.show()
+
+
 def boxplot_comparison(lines1_mismatches, lines2_mismatches):
-    differences = lines1_mismatches-lines2_mismatches
-    relative_differences = differences / lines2_mismatches.replace(0,float('nan'))
-    #plot with absolute diference
+    differences = lines1_mismatches - lines2_mismatches
+    relative_differences = differences / lines2_mismatches.replace(0, float("nan"))
+    # plot with absolute diference
     plt.figure(figsize=(12, 6))
     differences[["p_from_mw", "q_from_mvar", "p_to_mw", "q_to_mvar"]].boxplot(rot=90)
     plt.title("Boxplot of Absolute Differences")
     plt.ylabel("Difference")
     plt.tight_layout()
     plt.show()
-    #plot with relative differences
+    # plot with relative differences
     plt.figure(figsize=(12, 6))
-    relative_differences[["p_from_mw", "q_from_mvar", "p_to_mw", "q_to_mvar"]].boxplot(rot=90)
+    relative_differences[["p_from_mw", "q_from_mvar", "p_to_mw", "q_to_mvar"]].boxplot(
+        rot=90
+    )
     plt.title("Boxplot of Relative Differences to AC")
     plt.ylabel("Relative Difference")
     plt.tight_layout()
     plt.ylim(-100, 100)
     plt.show()
 
-def run_result_comparison(ac_result,qc_result,component_name, id_col="id", label_ac="AC",label_qc="QC",tol=None, exclude_cols=None,):
+
+def run_result_comparison(
+    ac_result,
+    qc_result,
+    component_name,
+    id_col="id",
+    label_ac="AC",
+    label_qc="QC",
+    tol=None,
+    exclude_cols=None,
+):
     if exclude_cols is None:
         exclude_cols = [
             "active",
@@ -679,10 +725,14 @@ def run_result_comparison(ac_result,qc_result,component_name, id_col="id", label
     qc_tables = solver_result_to_tables(qc_result)
     print(f"QC tables for {component_name}: \n {qc_tables[component_name]}")
     if component_name not in ac_tables:
-        raise KeyError(f"{component_name} not found in AC result. Available: {list(ac_tables)}")
+        raise KeyError(
+            f"{component_name} not found in AC result. Available: {list(ac_tables)}"
+        )
 
     if component_name not in qc_tables:
-        raise KeyError(f"{component_name} not found in QC result. Available: {list(qc_tables)}")
+        raise KeyError(
+            f"{component_name} not found in QC result. Available: {list(qc_tables)}"
+        )
 
     ac = ac_tables[component_name].copy()
     qc = qc_tables[component_name].copy()
@@ -696,17 +746,15 @@ def run_result_comparison(ac_result,qc_result,component_name, id_col="id", label
     common_cols = ac.columns.intersection(qc.columns)
 
     numeric_cols = [
-        c for c in common_cols
+        c
+        for c in common_cols
         if c not in exclude_cols
         and pd.api.types.is_numeric_dtype(ac[c])
         and pd.api.types.is_numeric_dtype(qc[c])
     ]
 
     if tol is not None:
-        numeric_cols = [
-            c for c in numeric_cols
-            if ((ac[c] - qc[c]).abs() > tol).any()
-        ]
+        numeric_cols = [c for c in numeric_cols if ((ac[c] - qc[c]).abs() > tol).any()]
 
     if not numeric_cols:
         print(f"No numeric columns to plot for {component_name}.")
@@ -725,6 +773,8 @@ def run_result_comparison(ac_result,qc_result,component_name, id_col="id", label
         plt.grid(True)
         plt.tight_layout()
         plt.show()
+
+
 def solver_result_to_tables(result):
     tables = {}
 
@@ -748,6 +798,8 @@ def solver_result_to_tables(result):
             "Print dir(result) and check where monee stores component tables."
         )
     return tables
+
+
 def find_columns_more_than_percent_different(table1, table2, tol=0.05, id_col="id"):
     df1 = table1.copy()
     df2 = table2.copy()
@@ -762,7 +814,9 @@ def find_columns_more_than_percent_different(table1, table2, tol=0.05, id_col="i
     different_cols = []
 
     for col in df1.columns:
-        if not ( pd.api.types.is_numeric_dtype(df1[col]) and pd.api.types.is_numeric_dtype(df2[col])
+        if not (
+            pd.api.types.is_numeric_dtype(df1[col])
+            and pd.api.types.is_numeric_dtype(df2[col])
         ):
             continue
 
@@ -788,7 +842,9 @@ def find_columns_more_than_percent_different(table1, table2, tol=0.05, id_col="i
     return different_cols
 
 
-def compare_extracted_tables_more_than_percent( AC_result,QC_result,tol=0.05,id_col="id"):
+def compare_extracted_tables_more_than_percent(
+    AC_result, QC_result, tol=0.05, id_col="id"
+):
     ac_tables = solver_result_to_tables(AC_result)
     qc_tables = solver_result_to_tables(QC_result)
     comparison = {}
@@ -824,29 +880,31 @@ def compare_extracted_tables_more_than_percent( AC_result,QC_result,tol=0.05,id_
         }
 
     return comparison
-#PP_net = PP_create_two_line_power_example()
+
+
+# PP_net = PP_create_two_line_power_example()
 print("--------------Pandapower AC--------------------------")
 PP_net = pp_create_66bus_high_meshed()
-PP_results = PP_test_power_network(PP_net, AC = True, show_results = False)
+PP_results = PP_test_power_network(PP_net, AC=True, show_results=False)
 print("--------------Monee AC--------------------------")
 monee_net_MISOCP = monee_create_three_string_network()
 monee_net_MISOCP.apply_formulation(EL_MISOCP_FORMULATION)
-monee_result_MISOCP = monee_test_power_network(monee_net_MISOCP, show_results = False)
-#For result table comparison
+monee_result_MISOCP = monee_test_power_network(monee_net_MISOCP, show_results=False)
+# For result table comparison
 
 print("--------------Monee QC--------------------------")
 monee_net_QC = monee_create_three_string_network()
 monee_net_QC.apply_formulation(EL_QC_FORMULATION)
-monee_result_QC = monee_test_power_network(monee_net_QC, show_results = False)
-#For result table comparison
+monee_result_QC = monee_test_power_network(monee_net_QC, show_results=False)
+# For result table comparison
 
 run_result_comparison(monee_result_MISOCP, monee_result_QC, "Bus")
 run_result_comparison(monee_result_MISOCP, monee_result_QC, "PowerLine")
 run_result_comparison(monee_result_MISOCP, monee_result_QC, "PowerLoad")
 run_result_comparison(monee_result_MISOCP, monee_result_QC, "PowerGenerator")
-#column_comparison = compare_extracted_tables_more_than_percent(monee_result_AC, monee_result_QC)
-#print(column_comparison)
-'''
+# column_comparison = compare_extracted_tables_more_than_percent(monee_result_AC, monee_result_QC)
+# print(column_comparison)
+"""
 print("--------------Result comparison-------------------------")
 print("Pandapower AC with Monee AC")
 compare_line_results(PP_net, monee_result_AC)
@@ -873,9 +931,9 @@ print("Compare monee results")
 lines1_mismatches , lines2_mismatches = compare_monee_results(monee_opf_result_QC, monee_opf_result_AC)
 plot_column_compare(lines1_mismatches, lines2_mismatches)
 boxplot_comparison(lines1_mismatches, lines2_mismatches)
-'''
-#todo plot voltages against each other
-#todo look at current calculation (nur untere bound definiert, ist nur untere bound im paper oder fehlt da was?) -> im paper nur untere bound
+"""
+# todo plot voltages against each other
+# todo look at current calculation (nur untere bound definiert, ist nur untere bound im paper oder fehlt da was?) -> im paper nur untere bound
 # ggf pyomo mit gurobi statt gekko
 # Frage: branch.i_from_ka und to_ka in Ac, fehlt da nicht eine Wurzel für tatsächliche Crrent?
 # todo voltage fehlt da ein faktor? je kleiner desto näher ist QC an AC
